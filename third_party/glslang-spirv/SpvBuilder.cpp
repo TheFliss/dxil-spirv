@@ -1268,6 +1268,21 @@ void Builder::addDecoration(Id id, Decoration decoration, int num)
     decorations.push_back(std::unique_ptr<Instruction>(dec));
 }
 
+// OpDecorateStringGOOGLE carries a literal string operand, e.g.
+// DecorationUserTypeGOOGLE, which SPIRV-Cross consumes to reconstruct
+// StructuredBuffer<T> declarations.
+void Builder::addDecorationString(Id id, Decoration decoration, const char* value)
+{
+    if (decoration == spv::DecorationMax)
+        return;
+    Instruction* dec = new Instruction(OpDecorateStringGOOGLE);
+    dec->addIdOperand(id);
+    dec->addImmediateOperand(decoration);
+    dec->addStringOperand(value);
+
+    decorations.push_back(std::unique_ptr<Instruction>(dec));
+}
+
 void Builder::removeDecorations(const dxil_spv::UnorderedSet<spv::Id> &ids)
 {
     decorations.erase(std::remove_if(decorations.begin(), decorations.end(),

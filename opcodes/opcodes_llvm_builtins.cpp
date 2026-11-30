@@ -2279,8 +2279,16 @@ bool emit_extract_value_instruction(Converter::Impl &impl, const llvm::ExtractVa
 	if (itr != impl.llvm_composite_meta.end())
 		effective_access_mask = itr->second.access_mask & ~itr->second.access_mask_is_undef;
 
+	// A structural cbuffer load with a single accessed lane was rewritten to a
+	// plain member load; extracts at exactly that lane forward the load itself.
+	bool forwarded_lane_match = itr != impl.llvm_composite_meta.end() &&
+	                            !itr->second.forced_composite && itr->second.has_forwarded_lane &&
+	                            instruction->getNumIndices() == 1 &&
+	                            instruction->getIndices()[0] == itr->second.forwarded_lane;
+
 	if (itr != impl.llvm_composite_meta.end() &&
-	    (effective_access_mask == 0x1 || itr->second.components == 1) &&
+	    ((effective_access_mask == 0x1 || itr->second.components == 1) ||
+	     forwarded_lane_match) &&
 	    !itr->second.forced_composite)
 	{
 		// Forward the ID. The composite was originally emitted as a scalar.

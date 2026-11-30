@@ -1160,6 +1160,15 @@ static bool build_load_resource_handle(Converter::Impl &impl, spv::Id base_resou
 
 		op->add_id(offset_id);
 
+		// Remember the array base and index so later structured member accesses
+		// can emit one flat access chain rooted at the array variable, like
+		// DXC -spirv does, instead of chaining through this intermediate
+		// per-element pointer (which decompiles with a wrapper ._m0 member).
+		// A side map is used because the caller overwrites the handle meta
+		// right after this returns.
+		if (!reference.bindless && reference.base_resource_is_array && offset_id)
+			impl.array_handle_rebase[op->id] = { base_resource_id, offset_id };
+
 		// Some compilers require the index to be marked as NonUniformEXT, even if it not required by Vulkan spec.
 		// Avoid SPIR-V validation error if same index is used for multiple resources.
 		if (is_non_uniform && instruction_offset_value)
@@ -2617,6 +2626,150 @@ static bool emit_cbuffer_load_root_constant(Converter::Impl &impl, const llvm::C
 	                                    impl.root_constant_num_words + impl.root_descriptor_count);
 }
 
+// HLSL-friendly structured block load: the block is one member per 16-byte
+// register window, so CBufferLoadLegacy(regIndex) is a straight
+// AccessChain { 0, regIndex } + Load.  Integer windows bitcast to float
+// exactly like the legacy raw-array path does, keeping ABI compatibility.
+static bool emit_cbuffer_load_structured_block(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                               const Converter::Impl::ResourceMeta &meta, unsigned reg_index)
+{
+	auto &builder = impl.builder();
+	auto *result_type = instruction->getType();
+	auto *result_component_type = get_composite_element_type(result_type);
+
+	if (reg_index >= meta.hlsl_windows.size())
+	{
+		LOGE("CBufferLoadLegacy: register index %u out of range for structured block.\n", reg_index);
+		return false;
+	}
+
+	const auto &window = meta.hlsl_windows[reg_index];
+
+	spv::Id value_type_id = window.type_id;
+
+	Operation *access_chain_op = impl.allocate(
+			spv::OpAccessChain, builder.makePointer(meta.storage, value_type_id));
+	// The block is a struct with one member per register window, so a single
+	// constant member index addresses the whole window.
+	access_chain_op->add_ids({ meta.var_id, builder.makeUintConstant(reg_index) });
+	impl.add(access_chain_op);
+
+	if (meta.non_uniform)
+		builder.addDecoration(access_chain_op->id, spv::DecorationNonUniformEXT);
+
+	Operation *load_op = impl.allocate(spv::OpLoad, instruction, value_type_id);
+	load_op->add_id(access_chain_op->id);
+	impl.add(load_op);
+	spv::Id loaded_id = load_op->id;
+
+	// The legacy 16-bit ABI (CBufRet.i16.8 / CBufRet.f16.8) hands back eight
+	// 16-bit scalars covering the whole 16-byte register.  The structured
+	// block always stores windows as 32-bit, so reinterpret the loaded vec4
+	// into an eight-element composite exactly like the raw array path does.
+	// Returning the vec4 as-is would make extractvalue index the vec4 with a
+	// 16-bit result type, which is invalid SPIR-V.
+	bool requested_integer = result_component_type->getTypeID() == llvm::Type::TypeID::IntegerTyID;
+	if (type_is_16bit(result_component_type) && window.bits == 32)
+	{
+		spv::Id source_scalar = window.is_integer ?
+			builder.makeUintType(32) : builder.makeFloatType(32);
+		return build_bitcast_32x4_to_16x8_composite(impl, instruction, loaded_id, source_scalar);
+	}
+
+	// The legacy 64-bit ABI returns two 64-bit scalars per register.  Reinterpret
+	// the 32-bit window into a <2 x 64-bit> vector and stop there; the vec4 ABI
+	// construction below is only meaningful for 32-bit results.
+	if (type_is_64bit(result_component_type) && window.bits == 32)
+	{
+		spv::Id target_scalar = requested_integer ?
+			builder.makeUintType(64) : builder.makeFloatType(64);
+		Operation *cast_op = impl.allocate(spv::OpBitcast, builder.makeVectorType(target_scalar, 2));
+		cast_op->add_id(loaded_id);
+		impl.add(cast_op);
+		impl.rewrite_value(instruction, cast_op->id);
+		return true;
+	}
+
+	// The legacy ABI returns a vec4 (or 64-bit vec2) of the requested
+	// component type.  Reinterpret the window if the requested type differs
+	// from the stored window type.
+	unsigned requested_bits = 32;
+	if (type_is_64bit(result_component_type))
+		requested_bits = 64;
+	else if (type_is_16bit(result_component_type))
+		requested_bits = 16;
+
+	if (window.is_integer != requested_integer && window.bits == requested_bits)
+	{
+		// Same width, different signedness/typedness: bitcast the loaded value.
+		spv::Id target_scalar = requested_integer ?
+				builder.makeUintType(requested_bits) : builder.makeFloatType(requested_bits);
+		spv::Id target_type = window.vecsize > 1 ?
+				builder.makeVectorType(target_scalar, window.vecsize) : target_scalar;
+		Operation *cast_op = impl.allocate(spv::OpBitcast, target_type);
+		cast_op->add_id(loaded_id);
+		impl.add(cast_op);
+		loaded_id = cast_op->id;
+	}
+	else if (window.bits != requested_bits || window.vecsize != 4)
+	{
+		// Width mismatch (e.g. f32 window loaded as i32): bitcast via the
+		// equivalent-width type of the stored window, then widen/narrow to
+		// the legacy vec4 ABI below.
+		spv::Id same_width_scalar = window.is_integer ?
+				builder.makeUintType(window.bits) : builder.makeFloatType(window.bits);
+		spv::Id same_width_type = window.vecsize > 1 ?
+				builder.makeVectorType(same_width_scalar, window.vecsize) : same_width_scalar;
+		if (same_width_type != value_type_id)
+		{
+			Operation *cast_op = impl.allocate(spv::OpBitcast, same_width_type);
+			cast_op->add_id(loaded_id);
+			impl.add(cast_op);
+			loaded_id = cast_op->id;
+		}
+	}
+
+	impl.rewrite_value(instruction, loaded_id);
+
+	// 32-bit legacy ABI: CBufRet is a struct of 4 scalars, and consumers run
+	// extractvalue on the rewritten value, so always hand back a vec4.
+	// (64-bit results return early above with a <2 x 64-bit> vector.)
+	spv::Id component_id = impl.get_type_id(result_component_type);
+	if (window.vecsize != 4)
+	{
+		Operation *undef_op = impl.allocate(spv::OpUndef, component_id);
+		impl.add(undef_op);
+		Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, builder.makeVectorType(component_id, 4));
+		for (unsigned c = 0; c < 4; c++)
+		{
+			if (c < window.vecsize)
+			{
+				if (window.vecsize == 1)
+				{
+					construct_op->add_id(loaded_id);
+				}
+				else
+				{
+					Operation *ex = impl.allocate(spv::OpCompositeExtract, component_id);
+					ex->add_id(loaded_id);
+					ex->add_id(builder.makeUintConstant(c));
+					impl.add(ex);
+					construct_op->add_id(ex->id);
+				}
+			}
+			else
+			{
+				construct_op->add_id(undef_op->id);
+			}
+		}
+		impl.add(construct_op);
+		impl.rewrite_value(instruction, construct_op->id);
+	}
+
+	return true;
+}
+
+
 bool cbuffer_supports_gep_punchthrough(Converter::Impl &impl, const llvm::Value *cbv_handle)
 {
 	auto itr = impl.llvm_value_to_cbv_resource_index_map.find(cbv_handle);
@@ -2750,6 +2903,41 @@ bool emit_gep_as_cbuffer_scalar_offset(Converter::Impl &impl, const llvm::GetEle
 	}
 	else
 	{
+		// Structured HLSL-friendly block: constant GEPs become constant
+		// member/component chains. Dynamic scalar indices cannot address struct
+		// members in SPIR-V, so the conversion fails here and the caller is
+		// expected to retry without the HLSL-friendly option (raw path).
+		const auto *index_constant = llvm::dyn_cast<llvm::ConstantInt>(instruction->getOperand(2));
+		if (!meta.hlsl_windows.empty())
+		{
+			if (!index_constant)
+				return false;
+
+			uint64_t scalar = index_constant->getUniqueInteger().getZExtValue() * stride + scalar_index_offset;
+			uint32_t window_index = uint32_t(scalar / 4);
+			uint32_t component = uint32_t(scalar % 4);
+			if (window_index >= meta.hlsl_windows.size())
+				return false;
+
+			auto &window = meta.hlsl_windows[window_index];
+			if (elem_type->isIntegerTy() != window.is_integer)
+				return false;
+			if (window.vecsize == 1 && component != 0)
+				return false;
+			if (window.vecsize > 1 && component >= window.vecsize)
+				return false;
+
+			Operation *chain_op = impl.allocate(
+			    spv::OpAccessChain, instruction,
+			    builder.makePointer(meta.storage, impl.get_type_id(elem_type)));
+			chain_op->add_id(ptr_id);
+			chain_op->add_id(builder.makeUintConstant(window_index));
+			if (window.vecsize > 1)
+				chain_op->add_id(builder.makeUintConstant(component));
+			impl.add(chain_op);
+			return true;
+		}
+
 		RawType raw_type = elem_type->isIntegerTy() ? RawType::Integer : RawType::Float;
 		ptr_id = get_buffer_alias_handle(impl, meta, ptr_id, raw_type, RawWidth::B32, 1);
 
@@ -2787,6 +2975,67 @@ bool emit_cbuffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *
 		{
 			return emit_cbuffer_load_shader_record(impl, instruction,
 												   impl.handle_to_root_member_offset[instruction->getOperand(1)]);
+		}
+		else if (meta.ubo_structural)
+		{
+			// Scalar CBufferLoad: the byte offset resolves to a single member
+			// (or one component of a vector/matrix member), like the legacy
+			// single-lane path.
+			auto &builder = impl.builder();
+			uint32_t byte_offset;
+			if (!get_constant_operand(instruction, 2, &byte_offset))
+				return false;
+			auto *scalar_ty = instruction->getType();
+			uint32_t scalar_bytes = (get_type_scalar_alignment(impl, scalar_ty));
+
+			Vector<uint32_t> chain;
+			uint32_t elem_index, comp_index;
+			const Converter::Impl::SBLayoutNode *leaf = nullptr;
+			if (!impl.ubo_resolve_member(meta.ubo_root, byte_offset, scalar_bytes, scalar_ty,
+			                             chain, elem_index, comp_index, leaf))
+				return false;
+
+			Operation *chain_op = impl.allocate(
+			    spv::OpAccessChain, builder.makePointer(meta.storage, leaf->type_id));
+			chain_op->add_id(meta.var_id);
+			for (uint32_t idx : chain)
+				chain_op->add_id(builder.makeUintConstant(idx));
+			impl.add(chain_op);
+
+			Operation *load_op = impl.allocate(spv::OpLoad, leaf->type_id);
+			load_op->add_id(chain_op->id);
+			impl.add(load_op);
+			spv::Id value = load_op->id;
+
+			if (leaf->kind == Converter::Impl::SBLayoutNode::Kind::Matrix)
+			{
+				spv::Id member_scalar = builder.getScalarTypeId(leaf->type_id);
+				Operation *extract_op = impl.allocate(spv::OpCompositeExtract, member_scalar);
+				extract_op->add_id(value);
+				extract_op->add_literal(elem_index);
+				extract_op->add_literal(comp_index);
+				impl.add(extract_op);
+				value = impl.convert_member_lane_to_abi(extract_op->id, *leaf, member_scalar,
+				                                        impl.get_type_id(scalar_ty));
+			}
+			else if (leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector)
+			{
+				spv::Id member_scalar = builder.getContainedTypeId(leaf->type_id, int(comp_index));
+				Operation *extract_op = impl.allocate(spv::OpCompositeExtract, member_scalar);
+				extract_op->add_id(value);
+				extract_op->add_literal(comp_index);
+				impl.add(extract_op);
+				value = impl.convert_member_lane_to_abi(extract_op->id, *leaf, member_scalar,
+				                                        impl.get_type_id(scalar_ty));
+			}
+			else
+			{
+				value = impl.convert_member_lane_to_abi(value, *leaf, leaf->type_id,
+				                                        impl.get_type_id(scalar_ty));
+			}
+
+			impl.rewrite_value(instruction, value);
+			return true;
 		}
 
 		// Handle min16float where we want FP16 value, but FP32 physical.
@@ -2899,6 +3148,453 @@ unsigned get_composite_element_count(llvm::Type *type)
 		return 1;
 }
 
+// Dynamic CBufferLoadLegacy on a structured block: load every register
+// window, normalize to the vec4 legacy ABI and select the right row with a
+// chain of OpSelect keyed on the dynamic register index.
+static bool emit_cbuffer_load_dynamic_windows(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                              const Converter::Impl::ResourceMeta &meta)
+{
+	auto &builder = impl.builder();
+	auto *result_type = instruction->getType();
+	auto *result_component_type = get_composite_element_type(result_type);
+
+	bool requested_integer = result_component_type->getTypeID() == llvm::Type::TypeID::IntegerTyID;
+	if (type_is_64bit(result_component_type) || type_is_16bit(result_component_type))
+		return false;
+
+	spv::Id component_id = impl.get_type_id(result_component_type);
+	spv::Id vec4_type = builder.makeVectorType(component_id, 4);
+	spv::Id reg_index_id = impl.get_id_for_value(instruction->getOperand(2));
+
+	Operation *undef_op = impl.allocate(spv::OpUndef, component_id);
+	impl.add(undef_op);
+
+	spv::Id selected = 0;
+	for (unsigned w = 0; w < meta.hlsl_windows.size(); w++)
+	{
+		const auto &window = meta.hlsl_windows[w];
+
+		Operation *access_chain_op = impl.allocate(
+		    spv::OpAccessChain, builder.makePointer(meta.storage, window.type_id));
+		access_chain_op->add_ids({ meta.var_id, builder.makeUintConstant(w) });
+		impl.add(access_chain_op);
+
+		Operation *load_op = impl.allocate(spv::OpLoad, window.type_id);
+		load_op->add_id(access_chain_op->id);
+		impl.add(load_op);
+		spv::Id loaded = load_op->id;
+
+		if (window.is_integer != requested_integer && window.bits == 32)
+		{
+			spv::Id target_scalar = requested_integer ?
+			                        builder.makeUintType(32) : builder.makeFloatType(32);
+			spv::Id target_type = window.vecsize > 1 ?
+			                      builder.makeVectorType(target_scalar, window.vecsize) : target_scalar;
+			Operation *cast_op = impl.allocate(spv::OpBitcast, target_type);
+			cast_op->add_id(loaded);
+			impl.add(cast_op);
+			loaded = cast_op->id;
+		}
+
+		spv::Id row_vec;
+		if (window.vecsize == 4)
+		{
+			row_vec = loaded;
+		}
+		else
+		{
+			Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, vec4_type);
+			for (unsigned c = 0; c < 4; c++)
+			{
+				if (c < window.vecsize)
+				{
+					if (window.vecsize == 1)
+					{
+						construct_op->add_id(loaded);
+					}
+					else
+					{
+						Operation *ex = impl.allocate(spv::OpCompositeExtract, component_id);
+						ex->add_id(loaded);
+						ex->add_id(builder.makeUintConstant(c));
+						impl.add(ex);
+						construct_op->add_id(ex->id);
+					}
+				}
+				else
+				{
+					construct_op->add_id(undef_op->id);
+				}
+			}
+			impl.add(construct_op);
+			row_vec = construct_op->id;
+		}
+
+		Operation *cond_op = impl.allocate(spv::OpIEqual, builder.makeBoolType());
+		cond_op->add_ids({ reg_index_id, builder.makeUintConstant(w) });
+		impl.add(cond_op);
+
+		Operation *select_op = impl.allocate(spv::OpSelect, vec4_type);
+		select_op->add_ids({ cond_op->id, row_vec, selected ? selected : row_vec });
+		impl.add(select_op);
+		selected = select_op->id;
+	}
+
+	impl.rewrite_value(instruction, selected);
+	return true;
+}
+
+static unsigned ubo_popcount(uint32_t v)
+{
+	unsigned count = 0;
+	while (v)
+	{
+		count += v & 1u;
+		v >>= 1;
+	}
+	return count;
+}
+
+// Structural cbuffer load: resolve each accessed ABI lane of the register to
+// a member chain of the uniform block.  A single accessed lane forwards its
+// member load directly (DXC-style output); multiple lanes assemble the ABI
+// composite from member loads with undef for lanes the shader ignores.
+static bool emit_cbuffer_load_structured_members(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                                 const Converter::Impl::ResourceMeta &meta, uint32_t reg_index)
+{
+	auto &builder = impl.builder();
+	auto *result_type = instruction->getType();
+	auto *component = get_composite_element_type(result_type);
+
+	unsigned lane_count, lane_bytes;
+	if (type_is_16bit(component))
+	{
+		lane_count = 8;
+		lane_bytes = 2;
+	}
+	else if (type_is_64bit(component))
+	{
+		lane_count = 2;
+		lane_bytes = 8;
+	}
+	else
+	{
+		lane_count = 4;
+		lane_bytes = 4;
+	}
+
+	auto &access_meta = impl.llvm_composite_meta[instruction];
+	uint32_t lane_mask = access_meta.access_mask & ((1u << lane_count) - 1);
+
+	spv::Id lane_scalar_type = impl.get_type_id(component);
+
+	spv::Id lane_values[8] = {};
+	for (unsigned lane = 0; lane < lane_count; lane++)
+	{
+		if (!((lane_mask >> lane) & 1u))
+			continue;
+
+		Vector<uint32_t> chain;
+		uint32_t elem_index, comp_index;
+		const Converter::Impl::SBLayoutNode *leaf = nullptr;
+		if (!impl.ubo_resolve_member(meta.ubo_root, reg_index * 16 + lane * lane_bytes, lane_bytes,
+		                             component, chain, elem_index, comp_index, leaf))
+			return false;
+
+		Operation *chain_op = impl.allocate(
+		    spv::OpAccessChain, builder.makePointer(meta.storage, leaf->type_id));
+		chain_op->add_id(meta.var_id);
+		for (uint32_t idx : chain)
+			chain_op->add_id(builder.makeUintConstant(idx));
+		impl.add(chain_op);
+
+		Operation *load_op = impl.allocate(spv::OpLoad, leaf->type_id);
+		load_op->add_id(chain_op->id);
+		impl.add(load_op);
+		spv::Id value = load_op->id;
+
+		if (leaf->kind == Converter::Impl::SBLayoutNode::Kind::Matrix)
+		{
+			// Extract with the member's component type, then reinterpret to
+			// the ABI lane type: the block member may be signed while the
+			// legacy ABI lane is unsigned (or vice versa).
+			spv::Id member_scalar = builder.getScalarTypeId(leaf->type_id);
+			Operation *extract_op = impl.allocate(spv::OpCompositeExtract, member_scalar);
+			extract_op->add_id(value);
+			extract_op->add_literal(elem_index);
+			extract_op->add_literal(comp_index);
+			impl.add(extract_op);
+			value = impl.convert_member_lane_to_abi(extract_op->id, *leaf, member_scalar, lane_scalar_type);
+		}
+		else if (leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector)
+		{
+			spv::Id member_scalar = builder.getContainedTypeId(leaf->type_id, int(comp_index));
+			Operation *extract_op = impl.allocate(spv::OpCompositeExtract, member_scalar);
+			extract_op->add_id(value);
+			extract_op->add_literal(comp_index);
+			impl.add(extract_op);
+			value = impl.convert_member_lane_to_abi(extract_op->id, *leaf, member_scalar, lane_scalar_type);
+		}
+		else
+		{
+			value = impl.convert_member_lane_to_abi(value, *leaf, leaf->type_id, lane_scalar_type);
+		}
+
+		lane_values[lane] = value;
+	}
+
+	if (ubo_popcount(lane_mask) == 1)
+	{
+		// A single accessed lane forwards its member load directly (DXC-style
+		// output) regardless of the lane index.  extractvalue at exactly that
+		// lane rewrites to the member load, so the ABI row composite with
+		// undef lanes is never materialized.
+		unsigned forwarded_lane = 0;
+		for (uint32_t m = lane_mask; (m & 1u) == 0; m >>= 1)
+			forwarded_lane++;
+
+		impl.rewrite_value(instruction, lane_values[forwarded_lane]);
+		access_meta.forced_composite = false;
+		access_meta.has_forwarded_lane = true;
+		access_meta.forwarded_lane = forwarded_lane;
+		access_meta.access_mask_is_undef = 0x10; // scalar-forwarded marker, never a real lane index
+		return true;
+	}
+
+	uint64_t cache_key = (uint64_t(lane_scalar_type) << 32) | lane_count;
+	auto itr = impl.ubo_lane_struct_cache.find(cache_key);
+	spv::Id struct_type;
+	if (itr != impl.ubo_lane_struct_cache.end())
+	{
+		struct_type = itr->second;
+	}
+	else
+	{
+		Vector<spv::Id> members;
+		members.reserve(lane_count);
+		for (unsigned lane = 0; lane < lane_count; lane++)
+			members.push_back(lane_scalar_type);
+		struct_type = builder.makeStructType(members, "");
+		impl.ubo_lane_struct_cache[cache_key] = struct_type;
+	}
+
+	Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, struct_type);
+	for (unsigned lane = 0; lane < lane_count; lane++)
+	{
+		if ((lane_mask >> lane) & 1u)
+			construct_op->add_id(lane_values[lane]);
+		else
+			construct_op->add_id(builder.createUndefinedConstant(lane_scalar_type));
+	}
+	impl.add(construct_op);
+	impl.rewrite_value(instruction, construct_op->id);
+	return true;
+}
+
+
+// Dynamic CBufferLoadLegacy on a structural cbuffer.  Register windows which
+// live inside a 16-byte strided array member are loaded through a dynamic
+// member-indexed chain (DXC-style); all other windows are loaded statically
+// from their members.  An OpSelect chain picks the row for the runtime
+// register index.
+static bool emit_cbuffer_load_structural_dynamic(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                                 const Converter::Impl::ResourceMeta &meta)
+{
+	auto &builder = impl.builder();
+	auto *result_type = instruction->getType();
+	auto *component = get_composite_element_type(result_type);
+
+	unsigned lane_count, lane_bytes;
+	if (type_is_16bit(component))
+	{
+		lane_count = 8;
+		lane_bytes = 2;
+	}
+	else if (type_is_64bit(component))
+	{
+		lane_count = 2;
+		lane_bytes = 8;
+	}
+	else
+	{
+		lane_count = 4;
+		lane_bytes = 4;
+	}
+
+	auto &access_meta = impl.llvm_composite_meta[instruction];
+	uint32_t lane_mask = access_meta.access_mask & ((1u << lane_count) - 1);
+
+	spv::Id lane_scalar_type = impl.get_type_id(component);
+
+	spv::Id reg_index_id = impl.get_id_for_value(instruction->getOperand(2));
+
+	unsigned num_windows = unsigned((meta.ubo_root.size + 15) / 16);
+
+	// ABI row type: a struct with one member per lane, like the static path.
+	spv::Id row_type;
+	{
+		uint64_t cache_key = (uint64_t(lane_scalar_type) << 32) | lane_count;
+		auto itr = impl.ubo_lane_struct_cache.find(cache_key);
+		if (itr != impl.ubo_lane_struct_cache.end())
+			row_type = itr->second;
+		else
+		{
+			Vector<spv::Id> members;
+			members.reserve(lane_count);
+			for (unsigned lane = 0; lane < lane_count; lane++)
+				members.push_back(lane_scalar_type);
+			row_type = builder.makeStructType(members, "");
+			impl.ubo_lane_struct_cache[cache_key] = row_type;
+		}
+	}
+
+	auto extract_lane_from_element = [&](spv::Id element, const Converter::Impl::SBLayoutNode &elem,
+	                                     unsigned lane) -> spv::Id {
+		if (elem.kind == Converter::Impl::SBLayoutNode::Kind::Vector)
+		{
+			if (lane >= elem.vector_count)
+				return builder.createUndefinedConstant(lane_scalar_type);
+			Operation *extract_op = impl.allocate(spv::OpCompositeExtract, elem.children[0].type_id);
+			extract_op->add_id(element);
+			extract_op->add_literal(lane);
+			impl.add(extract_op);
+			return extract_op->id;
+		}
+		else if (lane != 0)
+			return builder.createUndefinedConstant(lane_scalar_type);
+		else
+			return element;
+	};
+
+	spv::Id selected = 0;
+	for (unsigned w = 0; w < num_windows; w++)
+	{
+		spv::Id lane_values[8] = {};
+
+		Vector<uint32_t> dyn_chain;
+		uint32_t base_reg;
+		const Converter::Impl::SBLayoutNode *elem = nullptr;
+		bool dyn = impl.ubo_find_dynamic_window_array(meta.ubo_root, w, dyn_chain, base_reg, elem) &&
+		           elem->kind != Converter::Impl::SBLayoutNode::Kind::Struct &&
+		           (elem->kind == Converter::Impl::SBLayoutNode::Kind::Vector ?
+		                elem->size / elem->vector_count : elem->size) == lane_bytes;
+
+		if (dyn)
+		{
+			Operation *sub_op = impl.allocate(spv::OpISub, builder.makeUintType(32));
+			sub_op->add_ids({ reg_index_id, builder.makeUintConstant(base_reg) });
+			impl.add(sub_op);
+
+			Operation *chain_op = impl.allocate(
+			    spv::OpAccessChain, builder.makePointer(meta.storage, elem->type_id));
+			chain_op->add_id(meta.var_id);
+			// The structural block has no runtime array wrapper: member
+			// indices address the block directly, unlike the SSBO chains.
+			for (uint32_t idx : dyn_chain)
+				chain_op->add_id(builder.makeUintConstant(idx));
+			chain_op->add_id(sub_op->id);
+			impl.add(chain_op);
+
+			Operation *load_op = impl.allocate(spv::OpLoad, elem->type_id);
+			load_op->add_id(chain_op->id);
+			impl.add(load_op);
+
+			for (unsigned lane = 0; lane < lane_count; lane++)
+			{
+				if (!((lane_mask >> lane) & 1u))
+					continue;
+				spv::Id lane_value = extract_lane_from_element(load_op->id, *elem, lane);
+				spv::Id member_scalar = elem->kind == Converter::Impl::SBLayoutNode::Kind::Vector ?
+				                        elem->children[0].type_id : elem->type_id;
+				lane_values[lane] = impl.convert_member_lane_to_abi(lane_value, *elem, member_scalar,
+				                                                    lane_scalar_type);
+			}
+		}
+		else
+		{
+			for (unsigned lane = 0; lane < lane_count; lane++)
+			{
+				if (!((lane_mask >> lane) & 1u))
+					continue;
+
+				Vector<uint32_t> chain;
+				uint32_t elem_index, comp_index;
+				const Converter::Impl::SBLayoutNode *leaf = nullptr;
+				if (!impl.ubo_resolve_member(meta.ubo_root, w * 16 + lane * lane_bytes, lane_bytes,
+				                             component, chain, elem_index, comp_index, leaf))
+				{
+					// Unresolvable lanes are unspecified register padding in
+					// the original DXBC layout; produce undef for them.
+					lane_values[lane] = builder.createUndefinedConstant(lane_scalar_type);
+					continue;
+				}
+
+				Operation *chain_op = impl.allocate(
+				    spv::OpAccessChain, builder.makePointer(meta.storage, leaf->type_id));
+				chain_op->add_id(meta.var_id);
+				for (uint32_t idx : chain)
+					chain_op->add_id(builder.makeUintConstant(idx));
+				impl.add(chain_op);
+
+				Operation *load_op = impl.allocate(spv::OpLoad, leaf->type_id);
+				load_op->add_id(chain_op->id);
+				impl.add(load_op);
+				spv::Id value = load_op->id;
+
+				if (leaf->kind == Converter::Impl::SBLayoutNode::Kind::Matrix)
+				{
+					spv::Id member_scalar = builder.getScalarTypeId(leaf->type_id);
+					Operation *extract_op = impl.allocate(spv::OpCompositeExtract, member_scalar);
+					extract_op->add_id(value);
+					extract_op->add_literal(elem_index);
+					extract_op->add_literal(comp_index);
+					impl.add(extract_op);
+					value = impl.convert_member_lane_to_abi(extract_op->id, *leaf, member_scalar,
+					                                        lane_scalar_type);
+				}
+				else if (leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector)
+				{
+					spv::Id member_scalar = builder.getContainedTypeId(leaf->type_id, int(comp_index));
+					Operation *extract_op = impl.allocate(spv::OpCompositeExtract, member_scalar);
+					extract_op->add_id(value);
+					extract_op->add_literal(comp_index);
+					impl.add(extract_op);
+					value = impl.convert_member_lane_to_abi(extract_op->id, *leaf, member_scalar,
+					                                        lane_scalar_type);
+				}
+				else
+				{
+					value = impl.convert_member_lane_to_abi(value, *leaf, leaf->type_id, lane_scalar_type);
+				}
+
+				lane_values[lane] = value;
+			}
+		}
+
+		Operation *row_op = impl.allocate(spv::OpCompositeConstruct, row_type);
+		for (unsigned lane = 0; lane < lane_count; lane++)
+		{
+			if ((lane_mask >> lane) & 1u)
+				row_op->add_id(lane_values[lane]);
+			else
+				row_op->add_id(builder.createUndefinedConstant(lane_scalar_type));
+		}
+		impl.add(row_op);
+
+		Operation *cond_op = impl.allocate(spv::OpIEqual, builder.makeBoolType());
+		cond_op->add_ids({ reg_index_id, builder.makeUintConstant(w) });
+		impl.add(cond_op);
+
+		Operation *select_op = impl.allocate(spv::OpSelect, row_type);
+		select_op->add_ids({ cond_op->id, row_op->id, selected ? selected : row_op->id });
+		impl.add(select_op);
+		selected = select_op->id;
+	}
+
+	impl.rewrite_value(instruction, selected);
+	return true;
+}
+
 bool emit_cbuffer_load_legacy_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
 {
 	auto &builder = impl.builder();
@@ -2935,6 +3631,37 @@ bool emit_cbuffer_load_legacy_instruction(Converter::Impl &impl, const llvm::Cal
 		{
 			return emit_cbuffer_load_shader_record(impl, instruction,
 			                                       impl.handle_to_root_member_offset[instruction->getOperand(1)]);
+		}
+
+		// Structural cbuffer: constant registers resolve to member chains of
+		// the uniform block, matching DXC's field-level accesses.  Dynamic
+		// register indices load every window and pick the row at runtime.
+		if (meta.ubo_structural)
+		{
+			uint32_t reg_index = 0;
+			if (get_constant_operand(instruction, 2, &reg_index))
+				return emit_cbuffer_load_structured_members(impl, instruction, meta, reg_index);
+			if (emit_cbuffer_load_structural_dynamic(impl, instruction, meta))
+				return true;
+			LOGW("CBufferLoadLegacy: inexpressible dynamic register index on structural cbuffer.\n");
+			return false;
+		}
+
+		// HLSL-friendly structured block: if this resource was emitted as a
+		// structured block (meta.hlsl_leaves non-empty) and the register
+		// index is a compile-time constant, load through the actual block
+		// members so the SPIR-V keeps the field-level access pattern that
+		// spirv-cross reconstructs into cbuffer.field references.
+		if (!meta.hlsl_windows.empty())
+		{
+			uint32_t reg_index = 0;
+			if (get_constant_operand(instruction, 2, &reg_index))
+				return emit_cbuffer_load_structured_block(impl, instruction, meta, reg_index);
+			// Dynamic register index: select the register window at runtime.
+			if (emit_cbuffer_load_dynamic_windows(impl, instruction, meta))
+				return true;
+			// Non-32-bit legacy ABI: keep the raw array fallback.
+			LOGW("CBufferLoadLegacy: dynamic 64/16-bit register index, falling back to raw access.\n");
 		}
 
 		// Handle min16float where we want FP16 value, but FP32 physical.

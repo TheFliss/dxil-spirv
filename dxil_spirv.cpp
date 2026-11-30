@@ -177,6 +177,7 @@ static void print_help()
 	     "\t[--min-precision-native-16bit]\n"
 	     "\t[--raw-llvm]\n"
 	     "\t[--use-reflection-names]\n"
+	     "\t[--emit-hlsl-friendly]\n"
 	     "\t[--invariant-position]\n"
 	     "\t[--robust-physical-cbv-load]\n"
 	     "\t[--allow-arithmetic-relaxed-precision]\n"
@@ -234,6 +235,7 @@ struct Arguments
 	bool shader_i8_dot = false;
 	bool dual_source_blending = false;
 	bool debug_all_entry_points = false;
+	bool all_entry_points = false;
 	bool storage_input_output_16bit = false;
 	bool emit_source_name = false;
 	bool can_feed_rasterizer = true;
@@ -248,6 +250,7 @@ struct Arguments
 	bool min_precision_native_16bit = false;
 	bool raw_llvm = false;
 	bool use_reflection_names = false;
+	bool emit_hlsl_friendly = false;
 	bool invariant_position = false;
 	bool robust_physical_cbv_load = false;
 	bool allow_arithmetic_relaxed_precision = false;
@@ -840,6 +843,7 @@ int main(int argc, char **argv)
 	});
 	cbs.add("--entry", [&](CLIParser &parser) { args.entry_point = parser.next_string(); });
 	cbs.add("--debug-all-entry-points", [&](CLIParser &parser) { args.debug_all_entry_points = true; });
+	cbs.add("--all-entry-points", [&](CLIParser &parser) { args.all_entry_points = true; });
 	cbs.add("--storage-input-output-16bit", [&](CLIParser &parser) { args.storage_input_output_16bit = true; });
 	cbs.add("--descriptor-qa", [&](CLIParser &parser) {
 		args.descriptor_qa = true;
@@ -858,6 +862,7 @@ int main(int argc, char **argv)
 	cbs.add("--min-precision-native-16bit", [&](CLIParser &) { args.min_precision_native_16bit = true; });
 	cbs.add("--raw-llvm", [&](CLIParser &) { args.raw_llvm = true; });
 	cbs.add("--use-reflection-names", [&](CLIParser &) { args.use_reflection_names = true; });
+	cbs.add("--emit-hlsl-friendly", [&](CLIParser &) { args.emit_hlsl_friendly = true; });
 	cbs.add("--invariant-position", [&](CLIParser &) { args.invariant_position = true; });
 	cbs.add("--robust-physical-cbv-load", [&](CLIParser &) { args.robust_physical_cbv_load = true; });
 	cbs.add("--allow-arithmetic-relaxed-precision", [&](CLIParser &) { args.allow_arithmetic_relaxed_precision = true; });
@@ -1023,6 +1028,9 @@ int main(int argc, char **argv)
 	dxil_spv_converter converter;
 	if (dxil_spv_create_converter_with_reflection(blob, reflection_blob, &converter) != DXIL_SPV_SUCCESS)
 		return EXIT_FAILURE;
+
+	if (args.emit_hlsl_friendly)
+		dxil_spv_converter_enable_hlsl_friendly(converter);
 
 	dxil_spv_converter_set_srv_remapper(converter, remap_srv, &remapper);
 	dxil_spv_converter_set_sampler_remapper(converter, remap_sampler, &remapper);
@@ -1401,7 +1409,7 @@ int main(int argc, char **argv)
 	dxil_spv_converter_add_option(converter, &args.offset_buffer_layout.base);
 
 	unsigned num_entry_points = 1;
-	if (args.debug_all_entry_points)
+	if (args.debug_all_entry_points || args.all_entry_points)
 		dxil_spv_parsed_blob_get_num_entry_points(blob, &num_entry_points);
 
 	std::string final_output;
@@ -1409,7 +1417,7 @@ int main(int argc, char **argv)
 	for (unsigned entry_point = 0; entry_point < num_entry_points; entry_point++)
 	{
 		const char *demangled_entry = nullptr;
-		if (args.debug_all_entry_points)
+		if (args.debug_all_entry_points || args.all_entry_points)
 		{
 			dxil_spv_parsed_blob_get_entry_point_demangled_name(blob, entry_point, &demangled_entry);
 			dxil_spv_converter_set_entry_point(converter, demangled_entry);
@@ -1535,7 +1543,7 @@ int main(int argc, char **argv)
 		}
 		else
 		{
-			if (demangled_entry)
+			if (args.debug_all_entry_points)
 			{
 				LOGE("Cannot emit binary output when using debug-all-entry-points.\n");
 				return EXIT_FAILURE;

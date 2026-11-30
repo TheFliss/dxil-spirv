@@ -26,6 +26,7 @@
 #include "opcodes/opcodes_dxil_builtins.hpp"
 #include "opcodes/opcodes_llvm_builtins.hpp"
 #include "opcodes/dxil/dxil_common.hpp"
+#include "opcodes/dxil/dxil_buffer.hpp"
 #include "opcodes/dxil/dxil_workgraph.hpp"
 #include "opcodes/dxil/dxil_geometry.hpp"
 #include "opcodes/dxil/dxil_ray_tracing.hpp"
@@ -38,6 +39,12 @@
 
 #include <utility>
 #include <algorithm>
+
+namespace dxil_spv
+{
+bool type_is_composite_return_value(llvm::Type *type);
+llvm::Type *get_composite_element_type(llvm::Type *type);
+}
 
 namespace dxil_spv
 {
@@ -479,6 +486,2057 @@ Vector<Converter::Impl::RawDeclarationVariable> Converter::Impl::create_ubo_vari
 	return group;
 }
 
+// ---------------------------------------------------------------------------
+// HLSL-friendly cbuffer block emission.
+//
+// DXC emits a faithful LLVM struct type for every cbuffer (e.g.
+// "%CFParams = type { <4 x i32>, <4 x float>, i32, i32 }"), including
+// hostlayout.* wrappers for matrices and nested structs.  The default
+// dxil-spirv path flattens that into raw aliased UBO arrays, which is what
+// Vulkan wants at runtime, but completely destroys the block layout and field
+// information: spirv-cross then has to invent _m0-style member names and can
+// no longer express the packing rules, failing HLSL decompilation with
+// "cannot be expressed with either HLSL packing layout or packoffset".
+//
+// This path rebuilds the block from the LLVM struct type instead:
+//   - one UBO variable per cbuffer (no alias groups on a single binding),
+//   - OpMemberName per field (from the DXC reflection STAT part when
+//     available, synthesized "fieldN" otherwise),
+//   - Offset decorations that mirror the DXBC 16-byte cbuffer register grid,
+//     which is exactly the layout spirv-cross expects from HLSL cbuffers.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+// HLSL cbuffer packing helpers.  16-bit LLVM types are treated as 32-bit
+// here: min-precision (min16float & co) members are stored as 32-bit in
+// DXBC cbuffers, and true 16-bit storage is rejected by the cbv_size sanity
+// check in build_hlsl_friendly_ubo_type before the block is ever used.
+
+unsigned hlsl_type_align_bytes(const llvm::Type *type);
+
+unsigned hlsl_type_size_bytes(const llvm::Type *type)
+{
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::HalfTyID: return 4;
+	case llvm::Type::TypeID::FloatTyID: return 4;
+	case llvm::Type::TypeID::DoubleTyID: return 8;
+	case llvm::Type::TypeID::IntegerTyID:
+	{
+		unsigned bits = type->getIntegerBitWidth();
+		if (bits <= 16)
+			return 4;
+		return (bits + 7) / 8;
+	}
+	case llvm::Type::TypeID::VectorTyID:
+	{
+		
+		return unsigned(type->getVectorNumElements()) * hlsl_type_size_bytes(type->getVectorElementType());
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+	{
+		
+		return unsigned(type->getArrayNumElements()) * hlsl_type_size_bytes(type->getArrayElementType());
+	}
+	case llvm::Type::TypeID::StructTyID:
+	{
+		unsigned size = 0;
+		
+		for (unsigned i = 0; i < type->getStructNumElements(); i++)
+		{
+			unsigned msize = hlsl_type_size_bytes(type->getStructElementType(i));
+			unsigned malign = hlsl_type_align_bytes(type->getStructElementType(i));
+			unsigned offset = (size + malign - 1) / malign * malign;
+			size = offset + msize;
+		}
+		return size;
+	}
+	default:
+		return 0;
+	}
+}
+
+unsigned hlsl_type_align_bytes(const llvm::Type *type)
+{
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::HalfTyID: return 4;
+	case llvm::Type::TypeID::FloatTyID: return 4;
+	case llvm::Type::TypeID::DoubleTyID: return 8;
+	case llvm::Type::TypeID::IntegerTyID:
+	{
+		unsigned bits = type->getIntegerBitWidth();
+		if (bits <= 16)
+			return 4;
+		return (bits + 7) / 8;
+	}
+	case llvm::Type::TypeID::VectorTyID:
+	{
+		
+		unsigned elem_align = hlsl_type_align_bytes(type->getVectorElementType());
+		unsigned count = unsigned(type->getVectorNumElements());
+		return count >= 3 ? 16 : elem_align * count;
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+	{
+		
+		return hlsl_type_align_bytes(type->getArrayElementType());
+	}
+	case llvm::Type::TypeID::StructTyID:
+		return 16;
+	default:
+		return 0;
+	}
+}
+
+struct HLSLLeafField
+{
+	unsigned offset;
+	unsigned size;
+	bool is_integer;
+	unsigned bits;
+	String name;
+};
+
+void hlsl_collect_leaf_fields(const llvm::Type *type, unsigned base, Vector<HLSLLeafField> &leaves)
+{
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::HalfTyID:
+		leaves.push_back({ base, 4, false, 32 });
+		break;
+	case llvm::Type::TypeID::FloatTyID:
+		leaves.push_back({ base, 4, false, 32 });
+		break;
+	case llvm::Type::TypeID::DoubleTyID:
+		leaves.push_back({ base, 8, false, 64 });
+		break;
+	case llvm::Type::TypeID::IntegerTyID:
+	{
+		unsigned bits = type->getIntegerBitWidth();
+		if (bits <= 16)
+			leaves.push_back({ base, 4, true, 32 });
+		else
+			leaves.push_back({ base, (bits + 7) / 8, true, bits });
+		break;
+	}
+	case llvm::Type::TypeID::VectorTyID:
+	{
+		
+		const llvm::Type *ety = type->getVectorElementType();
+		HLSLLeafField leaf = { base, 0, false, 32 };
+		leaf.size = hlsl_type_size_bytes(ety);
+		leaf.is_integer = ety->getTypeID() == llvm::Type::TypeID::IntegerTyID;
+		leaf.bits = ety->getTypeID() == llvm::Type::TypeID::DoubleTyID ? 64 : 32;
+		leaf.size *= unsigned(type->getVectorNumElements());
+		leaves.push_back(leaf);
+		break;
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+	{
+		
+		unsigned esize = hlsl_type_size_bytes(type->getArrayElementType());
+		unsigned stride = (esize + 15) / 16 * 16;
+		for (unsigned i = 0, n = unsigned(type->getArrayNumElements()); i < n; i++)
+			hlsl_collect_leaf_fields(type->getArrayElementType(), base + i * stride, leaves);
+		break;
+	}
+	case llvm::Type::TypeID::StructTyID:
+	{
+		
+		unsigned offset = 0;
+		for (unsigned i = 0; i < type->getStructNumElements(); i++)
+		{
+			const llvm::Type *ety = type->getStructElementType(i);
+			unsigned esize = hlsl_type_size_bytes(ety);
+			unsigned ealign = hlsl_type_align_bytes(ety);
+			unsigned aligned = (offset + ealign - 1) / ealign * ealign;
+			hlsl_collect_leaf_fields(ety, base + aligned, leaves);
+			offset = aligned + esize;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+static bool llvm_types_structurally_equal(const llvm::Type *a, const llvm::Type *b, unsigned depth)
+{
+	if (a == b)
+		return true;
+	if (depth > 12 || !a || !b)
+		return false;
+	if (a->getTypeID() != b->getTypeID())
+		return false;
+
+	switch (a->getTypeID())
+	{
+	case llvm::Type::TypeID::StructTyID:
+	{
+		if (a->getStructNumElements() != b->getStructNumElements())
+			return false;
+		for (unsigned i = 0; i < a->getStructNumElements(); i++)
+			if (!llvm_types_structurally_equal(a->getStructElementType(i), b->getStructElementType(i), depth + 1))
+				return false;
+		return true;
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+		return a->getArrayNumElements() == b->getArrayNumElements() &&
+		       llvm_types_structurally_equal(a->getArrayElementType(), b->getArrayElementType(), depth + 1);
+	case llvm::Type::TypeID::PointerTyID:
+		return llvm_types_structurally_equal(a->getPointerElementType(), b->getPointerElementType(), depth + 1);
+	case llvm::Type::TypeID::VectorTyID:
+		return a->getVectorNumElements() == b->getVectorNumElements() &&
+		       llvm_types_structurally_equal(a->getVectorElementType(), b->getVectorElementType(), depth + 1);
+	default:
+		return true;
+	}
+}
+
+// Field annotations are (tag, value) pairs:
+//   6 = field name, 3 = byte offset, 13 = element count, 7 = basic type,
+//   2 = matrix dims node, 9 = cbuffer member flag.
+struct HLSLFieldAnnotation
+{
+	String name;
+	unsigned offset = 0;
+	unsigned vecsize = 1;
+	// HLSL scalar class from the type-annotation tag (7): matches DXC's
+	// HLSL_CLASS enum.  Only the integer classes matter for signedness:
+	// 1 = bool, 2 = int16, 3 = uint16, 4 = int, 5 = uint, 6 = int64,
+	// 7 = uint64, 8 = float16, 9 = float, 10 = double.
+	// 0 means "absent" (no annotation or non-scalar member).
+	unsigned scalar_class = 0;
+	// Matrix dimensions annotation (tag 2): { rows, cols, major } where
+	// major 1 = row_major and 2 = column_major; 0 = not a matrix field.
+	unsigned matrix_major = 0;
+	bool valid = false;
+};
+
+// DXC's LLVM bitcode cannot distinguish int from uint (both lower to i32);
+// the reflection annotations are the only place the scalar class survives.
+static bool hlsl_scalar_class_is_signed(unsigned cls)
+{
+	return cls == 2 || cls == 4 || cls == 6;
+}
+
+static HLSLFieldAnnotation parse_field_annotation(const llvm::MDNode *node)
+{
+	HLSLFieldAnnotation out;
+	if (!node)
+		return out;
+	for (unsigned i = 0; i + 1 < node->getNumOperands(); i += 2)
+	{
+		auto *tag_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(node->getOperand(i));
+		if (!tag_md)
+			return out;
+		uint64_t tag = tag_md->getValue()->getUniqueInteger().getZExtValue();
+		const auto &value = node->getOperand(i + 1);
+		switch (tag)
+		{
+		case 6:
+		{
+			auto *str = llvm::dyn_cast<llvm::MDString>(value);
+			if (!str)
+				return out;
+			out.name = str->getString();
+			break;
+		}
+		case 3:
+		{
+			auto *c = llvm::dyn_cast<llvm::ConstantAsMetadata>(value);
+			if (!c)
+				return out;
+			out.offset = unsigned(c->getValue()->getUniqueInteger().getZExtValue());
+			break;
+		}
+		case 13:
+		{
+			auto *c = llvm::dyn_cast<llvm::ConstantAsMetadata>(value);
+			if (!c)
+				return out;
+			out.vecsize = unsigned(c->getValue()->getUniqueInteger().getZExtValue());
+			break;
+		}
+		case 7:
+		{
+			auto *c = llvm::dyn_cast<llvm::ConstantAsMetadata>(value);
+			if (!c)
+				return out;
+			out.scalar_class = unsigned(c->getValue()->getUniqueInteger().getZExtValue());
+			break;
+		}
+		case 2:
+		{
+			auto *dims = llvm::dyn_cast<llvm::MDNode>(value);
+			if (!dims || dims->getNumOperands() < 3)
+				return out;
+			auto *major = llvm::dyn_cast<llvm::ConstantAsMetadata>(dims->getOperand(2));
+			if (!major)
+				return out;
+			out.matrix_major = unsigned(major->getValue()->getUniqueInteger().getZExtValue());
+			break;
+		}
+		default:
+			break;
+		}
+	}
+	out.valid = !out.name.empty();
+	return out;
+}
+
+// dx.typeAnnotations layout (decoded empirically from DXC 1.9 output):
+//   { i32 0, <type>* undef, <struct annot>, ... }  kind 0 = resource types;
+//   struct annot = { i32 size, <field annot>, ..., <nested array annot>? }.
+static void parse_reflection_annotation_table(
+    const llvm::MDNode *table,
+    Vector<std::pair<const llvm::Type *, const llvm::MDNode *>> &out)
+{
+	if (!table || table->getNumOperands() < 2)
+		return;
+	auto *kind_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(table->getOperand(0));
+	if (!kind_md || kind_md->getValue()->getUniqueInteger().getZExtValue() != 0)
+		return;
+
+	for (unsigned i = 1; i + 1 < table->getNumOperands(); i += 2)
+	{
+		auto *type_md = llvm::dyn_cast<llvm::ConstantAsMetadata>(table->getOperand(i));
+		auto *annot = llvm::dyn_cast<llvm::MDNode>(table->getOperand(i + 1));
+		if (!type_md || !annot)
+			continue;
+		const llvm::Type *ty = type_md->getValue()->getType();
+		if (ty && ty->getTypeID() == llvm::Type::TypeID::PointerTyID)
+			ty = ty->getPointerElementType();
+		if (ty)
+			out.push_back({ ty, annot });
+	}
+}
+
+using ReflectionAnnotationTable = Vector<std::pair<const llvm::Type *, const llvm::MDNode *>>;
+
+static const llvm::MDNode *find_reflection_type_annotation(const ReflectionAnnotationTable &table,
+                                                           const llvm::Type *ty, unsigned depth)
+{
+	if (!ty || depth > 12)
+		return nullptr;
+	for (auto &pair : table)
+		if (llvm_types_structurally_equal(ty, pair.first, depth))
+			return pair.second;
+	return nullptr;
+}
+
+static String sanitize_hlsl_member_name(const String &path)
+{
+	String out;
+	for (char c : path)
+	{
+		if (c == '.' || c == '[')
+			out += '_';
+		else if (c == ']')
+			continue;
+		else
+			out += c;
+	}
+	if (out.empty() || (out[0] >= '0' && out[0] <= '9'))
+		out = String("field_") + out;
+	return out;
+}
+
+static void hlsl_collect_annotated_leaves(const ReflectionAnnotationTable &table, const llvm::Type *type,
+                                          const llvm::MDNode *annot, unsigned base, const String &prefix,
+                                          Vector<HLSLLeafField> &leaves, unsigned depth)
+{
+	if (depth > 12)
+		return;
+
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::HalfTyID:
+	case llvm::Type::TypeID::FloatTyID:
+		leaves.push_back({ base, 4, false, 32, prefix });
+		break;
+	case llvm::Type::TypeID::DoubleTyID:
+		leaves.push_back({ base, 8, false, 64, prefix });
+		break;
+	case llvm::Type::TypeID::IntegerTyID:
+	{
+		unsigned bits = type->getIntegerBitWidth();
+		if (bits <= 16)
+			leaves.push_back({ base, 4, true, 32, prefix });
+		else
+			leaves.push_back({ base, (bits + 7) / 8, true, bits, prefix });
+		break;
+	}
+	case llvm::Type::TypeID::VectorTyID:
+	{
+		const llvm::Type *ety = type->getVectorElementType();
+		HLSLLeafField leaf = { base, 0, false, 32, prefix };
+		leaf.size = hlsl_type_size_bytes(ety);
+		leaf.is_integer = ety->getTypeID() == llvm::Type::TypeID::IntegerTyID;
+		leaf.bits = ety->getTypeID() == llvm::Type::TypeID::DoubleTyID ? 64 : 32;
+		leaf.size *= unsigned(type->getVectorNumElements());
+		leaves.push_back(leaf);
+		break;
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+	{
+		const llvm::Type *elem = type->getArrayElementType();
+		const llvm::MDNode *elem_annot = find_reflection_type_annotation(table, elem, depth + 1);
+		unsigned esize = hlsl_type_size_bytes(elem);
+		// HLSL packing: struct elements start on new 16-byte rows, scalars and
+		// vectors pack tightly.
+		unsigned stride = elem->getTypeID() == llvm::Type::TypeID::StructTyID ?
+		                  (esize + 15) / 16 * 16 : esize;
+		for (unsigned i = 0, n = unsigned(type->getArrayNumElements()); i < n; i++)
+		{
+			String elem_prefix = prefix;
+			if (!elem_prefix.empty())
+				elem_prefix += "_";
+			{
+				char index_buf[16];
+				snprintf(index_buf, sizeof(index_buf), "%u", i);
+				elem_prefix += index_buf;
+			}
+			hlsl_collect_annotated_leaves(table, elem, elem_annot, base + i * stride, elem_prefix, leaves,
+			                              depth + 1);
+		}
+		break;
+	}
+	case llvm::Type::TypeID::StructTyID:
+	{
+		unsigned offset = 0;
+		unsigned field_index = 0;
+		unsigned num_members = type->getStructNumElements();
+		for (unsigned i = 0; i < num_members; i++)
+		{
+			const llvm::Type *ety = type->getStructElementType(i);
+			unsigned esize = hlsl_type_size_bytes(ety);
+			unsigned ealign = hlsl_type_align_bytes(ety);
+			unsigned aligned = (offset + ealign - 1) / ealign * ealign;
+
+			// The annotation lists top-level fields in member order; trailing
+			// operands after the fields carry nested array annotations.
+			HLSLFieldAnnotation field;
+			if (annot && field_index + 1 < annot->getNumOperands())
+			{
+				if (auto *candidate = llvm::dyn_cast<llvm::MDNode>(annot->getOperand(field_index + 1)))
+					field = parse_field_annotation(candidate);
+			}
+
+			String member_prefix = prefix;
+			if (field.valid)
+			{
+				aligned = field.offset;
+				if (!member_prefix.empty())
+					member_prefix += ".";
+				member_prefix += field.name;
+			}
+
+			const llvm::MDNode *member_annot = find_reflection_type_annotation(table, ety, depth + 1);
+			hlsl_collect_annotated_leaves(table, ety, member_annot, base + aligned, member_prefix, leaves,
+			                              depth + 1);
+			offset = aligned + esize;
+			field_index++;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+} // namespace
+
+bool Converter::Impl::build_hlsl_friendly_ubo_type(const llvm::Type *cbv_type, unsigned cbv_size,
+                                                   const String &name, HLSLFriendlyUBO &out)
+{
+	auto &builder = spirv_module.get_builder();
+	const llvm::Type *root = cbv_type->getTypeID() == llvm::Type::TypeID::StructTyID ? cbv_type : nullptr;
+	if (!root || root->getStructNumElements() == 0)
+		return false;
+
+	unsigned struct_size = hlsl_type_size_bytes(cbv_type);
+	if (struct_size == 0)
+		return false;
+	if (cbv_size == 0)
+		cbv_size = 64 * 1024;
+
+	// Sanity check: our HLSL packing of the LLVM type must agree with the
+	// size DXC reported in the resource metadata, otherwise the members do
+	// not map onto the register grid and we must fall back to the raw path.
+	if ((struct_size + 15) / 16 != (cbv_size + 15) / 16)
+		return false;
+
+	Vector<HLSLLeafField> leaves;
+	hlsl_collect_annotated_leaves(reflection_type_annotations, root,
+	                              find_reflection_type_annotation(reflection_type_annotations, root, 0),
+	                              0, String(), leaves, 0);
+
+	unsigned num_windows = (struct_size + 15) / 16;
+	Vector<spv::Id> member_types;
+	Vector<String> member_names;
+	Vector<HLSLWindowInfo> windows;
+
+	for (unsigned w = 0; w < num_windows; w++)
+	{
+		unsigned window_offset = w * 16;
+		const HLSLLeafField *match = nullptr;
+		unsigned leaves_in_window = 0;
+		bool window_has_64bit = false;
+		bool window_has_non_64bit = false;
+		for (auto &leaf : leaves)
+		{
+			if (leaf.offset >= window_offset && leaf.offset < window_offset + 16)
+			{
+				leaves_in_window++;
+				if (leaf.bits == 64)
+					window_has_64bit = true;
+				else
+					window_has_non_64bit = true;
+				if (leaf.offset == window_offset)
+					match = &leaf;
+			}
+		}
+
+		// A window intersected by exactly one annotated leaf is named after
+		// that field; nested paths get flattened (a.b[2] -> a_b2).
+		String window_name;
+		unsigned intersecting = 0;
+		const HLSLLeafField *sole = nullptr;
+		for (auto &leaf : leaves)
+		{
+			if (leaf.offset < window_offset + 16 && leaf.offset + leaf.size > window_offset)
+			{
+				intersecting++;
+				sole = &leaf;
+			}
+		}
+		if (intersecting == 1 && sole && !sole->name.empty())
+		{
+			window_name = sanitize_hlsl_member_name(sole->name);
+			if (sole->offset < window_offset || sole->size > 16)
+			{
+				unsigned idx = (window_offset - sole->offset) / 16;
+				if (idx)
+				{
+					char index_buf[16];
+					snprintf(index_buf, sizeof(index_buf), "%u", idx);
+					window_name += index_buf;
+				}
+			}
+		}
+		if (window_name.empty())
+		{
+			char name_buf[32];
+			snprintf(name_buf, sizeof(name_buf), "field%u", w);
+			window_name = name_buf;
+		}
+
+		HLSLWindowInfo window = {};
+		if (window_has_64bit && !window_has_non_64bit && match && match->bits == 64)
+		{
+			spv::Id scalar = match->is_integer ? builder.makeUintType(64) : builder.makeFloatType(64);
+			window.type_id = builder.makeVectorType(scalar, 2);
+			window.is_integer = match->is_integer;
+			window.vecsize = 2;
+			window.bits = 64;
+		}
+		else if (!window_has_64bit && match && leaves_in_window == 1 &&
+		         match->bits == 32 && match->size <= 16 && (match->size % 4) == 0)
+		{
+			unsigned count = match->size / 4;
+			spv::Id scalar = match->is_integer ? builder.makeUintType(32) : builder.makeFloatType(32);
+			window.type_id = count > 1 ? builder.makeVectorType(scalar, count) : scalar;
+			window.is_integer = match->is_integer;
+			window.vecsize = count;
+			window.bits = 32;
+		}
+		else
+		{
+			// Mixed / padding / 16-bit window: keep the raw 32-bit x 4 view;
+			// integer loads bitcast as on the legacy path.
+			window.type_id = builder.makeVectorType(builder.makeFloatType(32), 4);
+			window.is_integer = false;
+			window.vecsize = 4;
+			window.bits = 32;
+		}
+
+		member_types.push_back(window.type_id);
+		member_names.push_back(window_name);
+		windows.push_back(window);
+	}
+
+	out.block_type = get_struct_type(member_types, 0, (name + "Block").c_str());
+	for (unsigned i = 0; i < member_types.size(); i++)
+		builder.addMemberDecoration(out.block_type, i, spv::DecorationOffset, i * 16);
+	builder.addDecoration(out.block_type, spv::DecorationBlock);
+	out.member_names = std::move(member_names);
+	out.windows = std::move(windows);
+	out.size = num_windows * 16;
+	return true;
+}
+
+spv::Id Converter::Impl::create_hlsl_friendly_ubo_variable(const llvm::MDNode *cbv, const llvm::Type *cbv_type,
+                                                            uint32_t range_size, unsigned cbv_size,
+                                                            const String &name, uint32_t cbv_index)
+{
+	(void)cbv;
+	auto &builder = spirv_module.get_builder();
+
+	// Prefer the faithful structural representation when the declared struct
+	// type and every cbuffer access in the shader allow it; this reproduces
+	// DXC's uniform block declaration and member-level loads.
+	if (spv::Id structural = try_create_structural_ubo_variable(cbv_type, range_size, cbv_size,
+	                                                            name, cbv_index))
+		return structural;
+	HLSLFriendlyUBO ubo = {};
+	if (!build_hlsl_friendly_ubo_type(cbv_type, cbv_size, name, ubo))
+		return 0;
+
+	spv::Id type_id = ubo.block_type;
+	if (range_size != 1)
+	{
+		if (range_size == ~0u)
+			type_id = builder.makeRuntimeArray(type_id);
+		else
+			type_id = builder.makeArrayType(type_id, builder.makeUintConstant(range_size), 0);
+	}
+
+	spv::Id var_id = create_variable(spv::StorageClassUniform, type_id,
+	                                 name.empty() ? nullptr : name.c_str());
+
+	// OpMemberName per register window: this is what spirv-cross turns into
+	// cbuffer field declarations when decompiling back to HLSL.
+	for (unsigned i = 0; i < ubo.member_names.size(); i++)
+		builder.addMemberName(ubo.block_type, int(i), ubo.member_names[i].c_str());
+
+	auto &meta = handle_to_resource_meta[var_id];
+	meta = {};
+	meta.kind = DXIL::ResourceKind::CBuffer;
+	meta.var_id = var_id;
+	meta.storage = spv::StorageClassUniform;
+	meta.hlsl_windows = std::move(ubo.windows);
+
+	return var_id;
+}
+
+void Converter::Impl::ensure_reflection_type_annotations()
+{
+	if (reflection_type_annotations.empty() && bitcode_reflection_parser)
+	{
+		auto &reflection_module = bitcode_reflection_parser->get_module();
+		if (auto *named = reflection_module.getNamedMetadata("dx.typeAnnotations"))
+			for (unsigned i = 0; i < named->getNumOperands(); i++)
+				if (auto *table = llvm::dyn_cast<llvm::MDNode>(named->getOperand(i)))
+					parse_reflection_annotation_table(table, reflection_type_annotations);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Faithful StructuredBuffer element layout reconstruction.
+//
+// DXC records the HLSL element struct for every structured buffer resource in
+// the DXIL type table (e.g. "%class.StructuredBuffer<PBRData>" wrapping
+// "%struct.PBRData").  Byte offsets are not recorded, but the HLSL structured
+// buffer packing rules are simple and were verified against DXC 1.7 output:
+//   - scalars align to their natural size; true 16-bit types use 2-byte
+//     alignment when -enable-16bit-types is in effect, and 4-byte min-precision
+//     packing otherwise,
+//   - vectors align to their element (float3 packs at offset 4 after a float),
+//   - matrices lower to arrays of row/column vectors and inherit that
+//     alignment,
+//   - nested structs align to their maximum member alignment,
+//   - the element stride equals the struct size rounded up to that alignment.
+// The computed stride must agree with the stride DXC reports in the resource
+// tags; otherwise the layout is rejected and the scalar alias path is used.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+static String sb_strip_type_name(const llvm::Type *type);
+
+struct SBTypeBuilder
+{
+	Converter::Impl &impl;
+	UnorderedMap<const llvm::Type *, spv::Id> &cache;
+
+	spv::Id build_scalar(const llvm::Type *type, unsigned scalar_class)
+	{
+		auto &b = impl.builder();
+		switch (type->getTypeID())
+		{
+		case llvm::Type::TypeID::IntegerTyID:
+		{
+			unsigned bits = type->getIntegerBitWidth();
+			bool is_signed = hlsl_scalar_class_is_signed(scalar_class);
+			if (bits == 1)
+				return b.makeUintType(32);
+			if (bits == 8)
+			{
+				b.addExtension("SPV_KHR_8bit_storage");
+				b.addCapability(spv::CapabilityStorageBuffer8BitAccess);
+				return is_signed ? b.makeIntType(8) : b.makeUintType(8);
+			}
+			if (bits == 16)
+			{
+				b.addCapability(spv::CapabilityStorageBuffer16BitAccess);
+				return is_signed ? b.makeIntType(16) : b.makeUintType(16);
+			}
+			if (bits == 64)
+			{
+				b.addCapability(spv::CapabilityInt64);
+				return is_signed ? b.makeIntType(64) : b.makeUintType(64);
+			}
+			return is_signed ? b.makeIntType(32) : b.makeUintType(32);
+		}
+		case llvm::Type::TypeID::HalfTyID:
+			b.addCapability(spv::CapabilityStorageBuffer16BitAccess);
+			return b.makeFloatType(16);
+		case llvm::Type::TypeID::DoubleTyID:
+			b.addCapability(spv::CapabilityFloat64);
+			return b.makeFloatType(64);
+		default:
+			return b.makeFloatType(32);
+		}
+	}
+
+	spv::Id build(Converter::Impl::SBLayoutNode &node)
+	{
+		auto &b = impl.builder();
+		switch (node.kind)
+		{
+		case Converter::Impl::SBLayoutNode::Kind::Scalar:
+			node.type_id = build_scalar(node.type, node.scalar_class);
+			break;
+
+		case Converter::Impl::SBLayoutNode::Kind::Vector:
+			node.type_id = b.makeVectorType(build(node.children[0]), node.vector_count);
+			break;
+
+		case Converter::Impl::SBLayoutNode::Kind::Array:
+		{
+			spv::Id elem = build(node.children[0]);
+			node.type_id = b.makeArrayType(elem, b.makeUintConstant(node.array_count), node.array_stride);
+			b.addDecoration(node.type_id, spv::DecorationArrayStride, node.array_stride);
+			break;
+		}
+
+		// SSBO layouts never contain Matrix nodes (sb_build_node unwraps
+		// matrix wrappers into row arrays), but the switch must stay complete.
+		case Converter::Impl::SBLayoutNode::Kind::Matrix:
+			node.type_id = 0;
+			break;
+
+		case Converter::Impl::SBLayoutNode::Kind::Struct:
+		{
+			auto itr = cache.find(node.type);
+			if (itr != cache.end())
+			{
+				// The struct type itself is shared, but this node belongs to a
+				// different layout tree whose children still need type ids.
+				node.type_id = itr->second;
+				for (auto &child : node.children)
+					build(child);
+				break;
+			}
+
+			Vector<Converter::Impl::SBLayoutNode *> order;
+			order.reserve(node.children.size());
+			for (auto &child : node.children)
+				order.push_back(&child);
+
+			Vector<spv::Id> built;
+			built.reserve(order.size());
+			for (auto *child : order)
+				built.push_back(build(*child));
+
+			// Named LLVM structs keep their original HLSL name (e.g. "Vert");
+			// node.name is the member name of the field this struct was found
+			// in and is not a meaningful type name for nested structs.
+			String type_name = node.name;
+			if (node.type && node.type->getTypeID() == llvm::Type::TypeID::StructTyID)
+			{
+				auto *struct_ty = llvm::cast<llvm::StructType>(node.type);
+				if (struct_ty->hasName())
+					type_name = sb_strip_type_name(node.type);
+			}
+			node.type_id = impl.get_struct_type(built, 0, type_name.c_str());
+			for (unsigned i = 0; i < order.size(); i++)
+			{
+				b.addMemberDecoration(node.type_id, i, spv::DecorationOffset, order[i]->offset);
+				if (!order[i]->name.empty())
+					b.addMemberName(node.type_id, i, order[i]->name.c_str());
+			}
+			cache[node.type] = node.type_id;
+			break;
+		}
+		}
+
+		return node.type_id;
+	}
+};
+
+static uint32_t sb_align_up(uint32_t value, uint32_t align)
+{
+	return (value + align - 1) / align * align;
+}
+
+static bool sb_scalar_layout(Converter::Impl &impl, const llvm::Type *type, uint32_t &size, uint32_t &align)
+{
+	bool native16 = impl.execution_mode_meta.native_16bit_operations;
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::IntegerTyID:
+		switch (type->getIntegerBitWidth())
+		{
+		case 1:
+		case 32:
+			size = 4;
+			align = 4;
+			return true;
+		case 8:
+			size = 1;
+			align = 1;
+			return true;
+		case 16:
+			// Without native 16-bit operations DXC packs min-precision types as
+			// 32-bit, which matches the 32-bit physical model used elsewhere.
+			if (!native16)
+			{
+				size = 4;
+				align = 4;
+				return true;
+			}
+			size = 2;
+			align = 2;
+			return true;
+		case 64:
+			size = 8;
+			align = 8;
+			return true;
+		default:
+			return false;
+		}
+	case llvm::Type::TypeID::HalfTyID:
+		if (!native16)
+		{
+			size = 4;
+			align = 4;
+			return true;
+		}
+		// 16-bit float layout requires the physical model to stay 16-bit.
+		if (!impl.support_native_fp16_operations())
+			return false;
+		size = 2;
+		align = 2;
+		return true;
+	case llvm::Type::TypeID::FloatTyID:
+		size = 4;
+		align = 4;
+		return true;
+	case llvm::Type::TypeID::DoubleTyID:
+		size = 8;
+		align = 8;
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Propagate an annotated scalar class down to the leaf a field resolves to:
+// vectors and arrays keep the element class; nested structs carry their own
+// annotations and are not overridden.
+static void sb_apply_scalar_class(Converter::Impl::SBLayoutNode &node, unsigned scalar_class,
+                                  unsigned matrix_major = 0)
+{
+	switch (node.kind)
+	{
+	case Converter::Impl::SBLayoutNode::Kind::Scalar:
+		if (scalar_class)
+			node.scalar_class = scalar_class;
+		break;
+	case Converter::Impl::SBLayoutNode::Kind::Vector:
+		if (scalar_class)
+			node.scalar_class = scalar_class;
+		if (!node.children.empty())
+			sb_apply_scalar_class(node.children[0], scalar_class);
+		break;
+	case Converter::Impl::SBLayoutNode::Kind::Matrix:
+		if (matrix_major)
+			node.matrix_major = matrix_major;
+		break;
+	case Converter::Impl::SBLayoutNode::Kind::Array:
+		if (!node.children.empty())
+			sb_apply_scalar_class(node.children[0], scalar_class, matrix_major);
+		break;
+	default:
+		break;
+	}
+}
+
+static bool sb_build_node(Converter::Impl &impl, const llvm::Type *type, const String &name,
+                          Converter::Impl::SBLayoutNode &node, unsigned depth)
+{
+	if (depth > 16)
+		return false;
+
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::HalfTyID:
+	case llvm::Type::TypeID::FloatTyID:
+	case llvm::Type::TypeID::DoubleTyID:
+	{
+		uint32_t size, align;
+		if (!sb_scalar_layout(impl, type, size, align))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Scalar;
+		node.type = type;
+		node.size = size;
+		node.align = align;
+		node.name = name;
+		return true;
+	}
+	case llvm::Type::TypeID::IntegerTyID:
+	{
+		unsigned bits = type->getIntegerBitWidth();
+		if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64)
+			return false;
+		uint32_t size, align;
+		if (!sb_scalar_layout(impl, type, size, align))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Scalar;
+		node.type = type;
+		node.size = size;
+		node.align = align;
+		node.name = name;
+		return true;
+	}
+	case llvm::Type::TypeID::VectorTyID:
+	{
+		const llvm::Type *ety = type->getVectorElementType();
+		unsigned count = type->getVectorNumElements();
+		if (count < 1 || count > 4)
+			return false;
+		// DXC flattens one-component vectors (HLSL float1) to plain scalars in
+		// its SPIR-V output; mirror that to avoid v1 types (which drag in
+		// SPV_EXT_long_vector) and to match the reference module exactly.
+		if (count == 1)
+			return sb_build_node(impl, ety, name, node, depth + 1);
+		uint32_t size, align;
+		if (!sb_scalar_layout(impl, ety, size, align))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Vector;
+		node.type = type;
+		node.vector_count = count;
+		node.align = align;
+		node.size = size * count;
+		node.name = name;
+		Converter::Impl::SBLayoutNode elem;
+		if (!sb_build_node(impl, ety, name, elem, depth + 1))
+			return false;
+		node.children.push_back(std::move(elem));
+		return true;
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+	{
+		const llvm::Type *ety = type->getArrayElementType();
+		uint64_t count = type->getArrayNumElements();
+		if (count == 0 || count > (1u << 20))
+			return false;
+		Converter::Impl::SBLayoutNode elem;
+		if (!sb_build_node(impl, ety, name, elem, depth + 1))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Array;
+		node.type = type;
+		node.name = name;
+		node.align = elem.align;
+		node.array_count = unsigned(count);
+		node.array_stride = sb_align_up(elem.size, elem.align);
+		node.size = node.array_stride * node.array_count;
+		node.children.push_back(std::move(elem));
+		return true;
+	}
+	case llvm::Type::TypeID::StructTyID:
+	{
+		unsigned num_members = type->getStructNumElements();
+		if (num_members == 0)
+			return false;
+
+		// DXC wraps matrices as a struct containing one array of vectors
+		// ("%class.matrix.float.4.4" = { [4 x <4 x float>] }).  The storage is
+		// identical to a plain array of vectors, so unwrap transparently.
+		if (num_members == 1 && type->getStructElementType(0)->getTypeID() == llvm::Type::TypeID::ArrayTyID)
+			return sb_build_node(impl, type->getStructElementType(0), name, node, depth + 1);
+
+		// Member names come from the DXC reflection annotations when present.
+		const llvm::MDNode *annot = find_reflection_type_annotation(impl.reflection_type_annotations, type, depth);
+
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Struct;
+		node.type = type;
+		node.name = name;
+		node.align = 1;
+		uint32_t cursor = 0;
+		for (unsigned i = 0; i < num_members; i++)
+		{
+			const llvm::Type *ety = type->getStructElementType(i);
+			Converter::Impl::SBLayoutNode child;
+			unsigned member_class = 0;
+			unsigned member_matrix_major = 0;
+			String member_name = name.empty() ? String() : name + ".";
+			{
+				char idx_buf[16];
+				snprintf(idx_buf, sizeof(idx_buf), "%u", i);
+				member_name += idx_buf;
+			}
+			if (annot && i + 1 < annot->getNumOperands())
+			{
+				if (auto *candidate = llvm::dyn_cast<llvm::MDNode>(annot->getOperand(i + 1)))
+				{
+					HLSLFieldAnnotation field = parse_field_annotation(candidate);
+					if (field.valid)
+						member_name = field.name;
+					member_class = field.scalar_class;
+					member_matrix_major = field.matrix_major;
+				}
+			}
+
+			if (!sb_build_node(impl, ety, member_name, child, depth + 1))
+				return false;
+			sb_apply_scalar_class(child, member_class, member_matrix_major);
+
+			cursor = sb_align_up(cursor, child.align);
+			child.offset = cursor;
+			cursor += child.size;
+			node.align = node.align > child.align ? node.align : child.align;
+			node.children.push_back(std::move(child));
+		}
+		node.size = sb_align_up(cursor, node.align);
+		return node.size > 0 && node.size <= (1u << 24);
+	}
+	default:
+		return false;
+	}
+}
+
+static String sb_strip_type_name(const llvm::Type *type)
+{
+	String name;
+	if (type->getTypeID() == llvm::Type::TypeID::StructTyID)
+	{
+		auto *struct_ty = llvm::cast<llvm::StructType>(type);
+		if (struct_ty->hasName())
+		{
+			const String &raw = struct_ty->getName();
+			if (raw.compare(0, 7, "struct.") == 0)
+				name = raw.substr(7);
+			else if (raw.compare(0, 6, "class.") == 0)
+				name = raw.substr(6);
+			else
+				name = raw;
+		}
+	}
+	if (name.empty())
+		name = "StructuredBufferElement";
+	return name;
+}
+//
+// DXC's own -spirv output declares a cbuffer as a uniform block that mirrors
+// the HLSL declaration ("%type_MeshCB = OpTypeStruct %_arr_MeshData_uint_4"),
+// with 16-bit members kept as-is and matrix members decorated with
+// MatrixStride/ColMajor.  Register-based CBufferLoadLegacy accesses are
+// resolved to member chains by mapping (register, ABI lane) onto the byte
+// grid of the member tree.  The layout below follows HLSL cbuffer packing:
+// scalars pack tightly, vectors never straddle a 16-byte register, and
+// structs/arrays align to 16 bytes.
+// ---------------------------------------------------------------------------
+
+
+// DXC wraps matrices in a named struct ("%class.matrix.float.4.4" =
+// { [4 x <4 x float>] }).
+static bool ubo_is_matrix_type(const llvm::Type *type)
+{
+	if (type->getTypeID() != llvm::Type::TypeID::StructTyID)
+		return false;
+	auto *struct_ty = llvm::cast<llvm::StructType>(type);
+	if (!struct_ty->hasName() || struct_ty->getStructNumElements() != 1)
+		return false;
+	if (struct_ty->getName().find("class.matrix") == String::npos)
+		return false;
+	const llvm::Type *inner = type->getStructElementType(0);
+	return inner->getTypeID() == llvm::Type::TypeID::ArrayTyID &&
+	       inner->getArrayElementType()->getTypeID() == llvm::Type::TypeID::VectorTyID;
+}
+
+static bool ubo_build_node(Converter::Impl &impl, const llvm::Type *type, const String &name,
+                           Converter::Impl::SBLayoutNode &node, unsigned depth)
+{
+	if (depth > 16)
+		return false;
+
+	if (ubo_is_matrix_type(type))
+	{
+		const llvm::Type *arr = type->getStructElementType(0);
+		const llvm::Type *vec = arr->getArrayElementType();
+		uint32_t esize, ealign;
+		if (!sb_scalar_layout(impl, vec->getVectorElementType(), esize, ealign))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Matrix;
+		node.type = type;
+		node.name = name;
+		node.align = 16;
+		node.array_count = unsigned(arr->getArrayNumElements());
+		node.array_stride = 16;
+		node.vector_count = vec->getVectorNumElements();
+		node.size = node.array_stride * node.array_count;
+		Converter::Impl::SBLayoutNode scalar;
+		if (!sb_build_node(impl, vec->getVectorElementType(), name, scalar, depth + 1))
+			return false;
+		node.children.push_back(std::move(scalar));
+		return node.size > 0 && node.size <= (1u << 24);
+	}
+
+	switch (type->getTypeID())
+	{
+	case llvm::Type::TypeID::HalfTyID:
+	case llvm::Type::TypeID::FloatTyID:
+	case llvm::Type::TypeID::DoubleTyID:
+	{
+		uint32_t size, align;
+		if (!sb_scalar_layout(impl, type, size, align))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Scalar;
+		node.type = type;
+		node.size = size;
+		node.align = align;
+		node.name = name;
+		return true;
+	}
+	case llvm::Type::TypeID::IntegerTyID:
+	{
+		unsigned bits = type->getIntegerBitWidth();
+		if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64)
+			return false;
+		uint32_t size, align;
+		if (!sb_scalar_layout(impl, type, size, align))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Scalar;
+		node.type = type;
+		node.size = size;
+		node.align = align;
+		node.name = name;
+		return true;
+	}
+	case llvm::Type::TypeID::VectorTyID:
+	{
+		const llvm::Type *ety = type->getVectorElementType();
+		unsigned count = type->getVectorNumElements();
+		if (count < 2 || count > 4)
+			return false;
+		uint32_t size, align;
+		if (!sb_scalar_layout(impl, ety, size, align))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Vector;
+		node.type = type;
+		node.vector_count = count;
+		node.align = align;
+		node.size = size * count;
+		node.name = name;
+		Converter::Impl::SBLayoutNode elem;
+		if (!sb_build_node(impl, ety, name, elem, depth + 1))
+			return false;
+		node.children.push_back(std::move(elem));
+		return true;
+	}
+	case llvm::Type::TypeID::ArrayTyID:
+	{
+		const llvm::Type *ety = type->getArrayElementType();
+		uint64_t count = type->getArrayNumElements();
+		if (count == 0 || count > (1u << 20))
+			return false;
+		Converter::Impl::SBLayoutNode elem;
+		if (!ubo_build_node(impl, ety, name, elem, depth + 1))
+			return false;
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Array;
+		node.type = type;
+		node.name = name;
+		// Cbuffer arrays align to a full register, and so does their stride.
+		node.align = 16;
+		node.array_count = unsigned(count);
+		node.array_stride = sb_align_up(elem.size, 16);
+		node.size = node.array_stride * node.array_count;
+		node.children.push_back(std::move(elem));
+		return node.size > 0 && node.size <= (1u << 24);
+	}
+	case llvm::Type::TypeID::StructTyID:
+	{
+		unsigned num_members = type->getStructNumElements();
+		if (num_members == 0)
+			return false;
+
+		const llvm::MDNode *annot = find_reflection_type_annotation(impl.reflection_type_annotations, type, depth);
+
+		node.kind = Converter::Impl::SBLayoutNode::Kind::Struct;
+		node.type = type;
+		// node.name stays the member name of the field which owns this
+		// struct; the SPIR-V type name is derived from the LLVM struct name
+		// by UBOTypeBuilder.  Member names come from the annotations.
+		node.name = name;
+		node.align = 16;
+		uint32_t cursor = 0;
+		for (unsigned i = 0; i < num_members; i++)
+		{
+			const llvm::Type *ety = type->getStructElementType(i);
+			Converter::Impl::SBLayoutNode child;
+			unsigned member_class = 0;
+			unsigned member_matrix_major = 0;
+			String member_name;
+			if (annot && i + 1 < annot->getNumOperands())
+			{
+				if (auto *candidate = llvm::dyn_cast<llvm::MDNode>(annot->getOperand(i + 1)))
+				{
+					HLSLFieldAnnotation field = parse_field_annotation(candidate);
+					if (field.valid)
+						member_name = field.name;
+					member_class = field.scalar_class;
+					member_matrix_major = field.matrix_major;
+				}
+			}
+			if (member_name.empty())
+			{
+				char idx_buf[16];
+				snprintf(idx_buf, sizeof(idx_buf), "field%u", i);
+				member_name = idx_buf;
+			}
+
+			if (!ubo_build_node(impl, ety, member_name, child, depth + 1))
+				return false;
+			sb_apply_scalar_class(child, member_class, member_matrix_major);
+
+			cursor = sb_align_up(cursor, child.align);
+			// HLSL cbuffer packing: a vector may not straddle a register.
+			if (child.kind == Converter::Impl::SBLayoutNode::Kind::Vector &&
+			    (cursor % 16) + child.size > 16)
+				cursor = sb_align_up(cursor, 16u);
+			child.offset = cursor;
+			cursor += child.size;
+			node.children.push_back(std::move(child));
+		}
+		node.size = sb_align_up(cursor, node.align);
+		return node.size > 0 && node.size <= (1u << 24);
+	}
+	default:
+		return false;
+	}
+}
+
+// SPIR-V type emission for the structural cbuffer tree.  Unlike the SSBO
+// builder, 16-bit scalars require UniformAndStorageBuffer16BitAccess and
+// matrix members are emitted as OpTypeMatrix with MatrixStride/ColMajor,
+// exactly like DXC's reference output.
+struct UBOTypeBuilder
+{
+	Converter::Impl &impl;
+	UnorderedMap<const llvm::Type *, spv::Id> &cache;
+	bool has_16bit = false;
+
+	spv::Id build_scalar(const llvm::Type *type, unsigned scalar_class)
+	{
+		auto &b = impl.builder();
+		switch (type->getTypeID())
+		{
+		case llvm::Type::TypeID::IntegerTyID:
+		{
+			unsigned bits = type->getIntegerBitWidth();
+			bool is_signed = hlsl_scalar_class_is_signed(scalar_class);
+			if (bits == 1)
+				return b.makeUintType(32);
+			if (bits == 8)
+			{
+				has_16bit = true;
+				return is_signed ? b.makeIntType(8) : b.makeUintType(8);
+			}
+			if (bits == 16)
+			{
+				has_16bit = true;
+				return is_signed ? b.makeIntType(16) : b.makeUintType(16);
+			}
+			if (bits == 64)
+			{
+				b.addCapability(spv::CapabilityInt64);
+				return is_signed ? b.makeIntType(64) : b.makeUintType(64);
+			}
+			return is_signed ? b.makeIntType(32) : b.makeUintType(32);
+		}
+		case llvm::Type::TypeID::HalfTyID:
+			has_16bit = true;
+			return b.makeFloatType(16);
+		case llvm::Type::TypeID::DoubleTyID:
+			b.addCapability(spv::CapabilityFloat64);
+			return b.makeFloatType(64);
+		default:
+			return b.makeFloatType(32);
+		}
+	}
+
+	spv::Id build(Converter::Impl::SBLayoutNode &node)
+	{
+		auto &b = impl.builder();
+		switch (node.kind)
+		{
+		case Converter::Impl::SBLayoutNode::Kind::Scalar:
+			node.type_id = build_scalar(node.type, node.scalar_class);
+			break;
+
+		case Converter::Impl::SBLayoutNode::Kind::Vector:
+			node.type_id = b.makeVectorType(build(node.children[0]), node.vector_count);
+			break;
+
+		case Converter::Impl::SBLayoutNode::Kind::Matrix:
+			// Majorness is a member decoration; it is emitted by the owning
+			// struct member loop from node.matrix_major.
+			node.type_id = b.makeMatrixType(build(node.children[0]), node.array_count, node.vector_count);
+			break;
+
+		case Converter::Impl::SBLayoutNode::Kind::Array:
+		{
+			spv::Id elem = build(node.children[0]);
+			node.type_id = b.makeArrayType(elem, b.makeUintConstant(node.array_count), node.array_stride);
+			b.addDecoration(node.type_id, spv::DecorationArrayStride, node.array_stride);
+			break;
+		}
+
+		case Converter::Impl::SBLayoutNode::Kind::Struct:
+		{
+			auto itr = cache.find(node.type);
+			if (itr != cache.end())
+			{
+				// The struct type itself is shared, but this node belongs to a
+				// different layout tree whose children still need type ids.
+				node.type_id = itr->second;
+				for (auto &child : node.children)
+					build(child);
+				break;
+			}
+
+			Vector<spv::Id> built;
+			built.reserve(node.children.size());
+			for (auto &child : node.children)
+				built.push_back(build(child));
+
+			// Named LLVM structs keep their original HLSL name; node.name is
+			// the member name of the field which owns this struct.  The block
+			// root keeps its DXC-style "type.<CBufferName>" name.
+			String type_name = node.name;
+			if (node.name.compare(0, 5, "type.") != 0 && node.type &&
+			    node.type->getTypeID() == llvm::Type::TypeID::StructTyID)
+			{
+				auto *struct_ty = llvm::cast<llvm::StructType>(node.type);
+				if (struct_ty->hasName())
+					type_name = sb_strip_type_name(node.type);
+			}
+			node.type_id = impl.get_struct_type(built, 0, type_name.c_str());
+			for (unsigned i = 0; i < node.children.size(); i++)
+			{
+				auto &child = node.children[i];
+				b.addMemberDecoration(node.type_id, i, spv::DecorationOffset, child.offset);
+				if (child.kind == Converter::Impl::SBLayoutNode::Kind::Matrix)
+				{
+					b.addMemberDecoration(node.type_id, i, spv::DecorationMatrixStride, child.array_stride);
+					// DXC inverts the majorness in its SPIR-V output (HLSL
+					// row_major becomes OpDecorate ColMajor); spirv-cross
+					// flips it back when rendering HLSL declarations.
+					b.addMemberDecoration(node.type_id, i,
+					                      child.matrix_major == 2 ? spv::DecorationRowMajor :
+					                      spv::DecorationColMajor);
+				}
+				if (!child.name.empty())
+					b.addMemberName(node.type_id, i, child.name.c_str());
+			}
+			cache[node.type] = node.type_id;
+			break;
+		}
+		}
+
+		return node.type_id;
+	}
+};
+
+static bool ubo_structural_feasible(Converter::Impl &impl, const llvm::Module &module,
+                                    uint32_t cbv_index, const Converter::Impl::SBLayoutNode &root)
+{
+	struct UBOLoadInfo
+	{
+		const llvm::CallInst *call;
+		uint32_t reg_index;
+		unsigned lane_count;
+		unsigned lane_bytes;
+	};
+
+	// Pass 1: collect the CBufferLoadLegacy calls that address this cbuffer.
+	Vector<UBOLoadInfo> loads;
+	for (const llvm::Function *func : module)
+	{
+		for (llvm::BasicBlock &bb : *func)
+		{
+			for (llvm::Instruction &inst : bb)
+			{
+				const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+				if (!call || !value_is_dx_op_instrinsic(call, DXIL::Op::CBufferLoadLegacy))
+					continue;
+
+				// Handles come from either the legacy dx.op.createHandle pattern
+				// or the metadata dx.op.createHandleForLib pattern; the cbv index
+				// map filled by the analysis pass covers both.
+				uint32_t load_cbv_index;
+				auto idx_itr = impl.llvm_value_to_cbv_resource_index_map.find(call->getOperand(1));
+				if (idx_itr != impl.llvm_value_to_cbv_resource_index_map.end())
+				{
+					load_cbv_index = idx_itr->second;
+				}
+				else
+				{
+					const auto *handle_call = llvm::dyn_cast<llvm::CallInst>(call->getOperand(1));
+					if (!handle_call || !value_is_dx_op_instrinsic(handle_call, DXIL::Op::CreateHandle))
+						return false;
+
+					uint32_t resource_class, range_id;
+					if (!get_constant_operand(handle_call, 1, &resource_class) ||
+					    !get_constant_operand(handle_call, 2, &range_id))
+						return false;
+					if (resource_class != unsigned(DXIL::ResourceType::CBV))
+						continue;
+					load_cbv_index = range_id;
+				}
+				if (load_cbv_index != cbv_index)
+					continue;
+
+				uint32_t reg_index;
+				// Dynamic register indices are allowed: every register window
+				// must either resolve statically or live inside a 16-byte
+				// strided array member (checked after the static pass).
+				bool dynamic = !get_constant_operand(call, 2, &reg_index);
+
+				auto *result_type = call->getType();
+				if (!type_is_composite_return_value(result_type))
+					return false;
+				auto *component = get_composite_element_type(result_type);
+
+				UBOLoadInfo info = {};
+				info.call = call;
+				info.reg_index = dynamic ? ~0u : reg_index;
+				if (type_is_16bit(component))
+				{
+					info.lane_count = 8;
+					info.lane_bytes = 2;
+				}
+				else if (type_is_64bit(component))
+				{
+					info.lane_count = 2;
+					info.lane_bytes = 8;
+				}
+				else
+				{
+					info.lane_count = 4;
+					info.lane_bytes = 4;
+				}
+				loads.push_back(info);
+			}
+		}
+	}
+
+	// Pass 2: track which ABI lanes the shader actually consumes.  The
+	// vendored IR has no use lists, so scan extractvalue instructions forward
+	// and flag whole-aggregate consumers through operand inspection.
+	Vector<uint32_t> lane_masks(loads.size(), 0);
+	Vector<bool> whole_used(loads.size(), false);
+	for (const llvm::Function *func : module)
+	{
+		for (llvm::BasicBlock &bb : *func)
+		{
+			for (llvm::Instruction &inst : bb)
+			{
+				if (const auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(&inst))
+				{
+					if (extract->getNumIndices() != 1)
+						continue;
+					unsigned lane = unsigned(extract->getIndices()[0]);
+					for (unsigned i = 0; i < loads.size(); i++)
+						if (extract->getOperand(0) == loads[i].call)
+							lane_masks[i] |= 1u << lane;
+					continue;
+				}
+
+				for (unsigned op = 0; op < inst.getNumOperands(); op++)
+				{
+					const llvm::Value *operand = inst.getOperand(op);
+					for (unsigned i = 0; i < loads.size(); i++)
+						if (operand == loads[i].call)
+							whole_used[i] = true;
+				}
+			}
+		}
+	}
+
+	unsigned num_windows = (root.size + 15) / 16;
+
+	// Pass 3: every accessed lane of a static load must resolve to exactly
+	// one member.  Dynamic loads are verified over all windows below.
+	for (unsigned i = 0; i < loads.size(); i++)
+	{
+		if (loads[i].reg_index == ~0u)
+			continue;
+		if (whole_used[i])
+			lane_masks[i] = (1u << loads[i].lane_count) - 1;
+		for (unsigned lane = 0; lane < loads[i].lane_count; lane++)
+		{
+			if (!((lane_masks[i] >> lane) & 1u))
+				continue;
+			Vector<uint32_t> chain;
+			uint32_t elem_index, comp_index;
+			const Converter::Impl::SBLayoutNode *leaf = nullptr;
+			if (!impl.ubo_resolve_member(root, loads[i].reg_index * 16 + lane * loads[i].lane_bytes,
+			                             loads[i].lane_bytes, nullptr, chain, elem_index, comp_index,
+			                             leaf))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+} // namespace
+
+bool Converter::Impl::ubo_resolve_member(const SBLayoutNode &root, uint32_t byte_start, uint32_t byte_size,
+                                         const llvm::Type *lane_type, Vector<uint32_t> &member_indices,
+                                         uint32_t &elem_index, uint32_t &comp_index,
+                                         const SBLayoutNode *&leaf) const
+{
+	elem_index = UINT32_MAX;
+	comp_index = UINT32_MAX;
+	leaf = nullptr;
+	member_indices.clear();
+
+	// ABI lane type compatibility: exact match, or a 16-bit integer member
+	// widened into a 32-bit integer lane.
+	auto lane_compatible = [&](const llvm::Type *member_ty, bool allow_widen) -> bool {
+		if (!lane_type)
+			return true;
+		if (member_ty == lane_type)
+			return true;
+		return allow_widen && member_ty && member_ty->isIntegerTy() &&
+		       member_ty->getIntegerBitWidth() == 16 && lane_type && lane_type->isIntegerTy() &&
+		       lane_type->getIntegerBitWidth() == 32;
+	};
+
+	const SBLayoutNode *node = &root;
+	uint32_t local = byte_start;
+
+	while (true)
+	{
+		if (local + byte_size > node->size)
+			return false;
+
+		switch (node->kind)
+		{
+		case Converter::Impl::SBLayoutNode::Kind::Struct:
+		{
+			const SBLayoutNode *child = nullptr;
+			for (unsigned i = 0; i < node->children.size(); i++)
+			{
+				const auto &c = node->children[i];
+				if (c.offset <= local && local + byte_size <= c.offset + c.size)
+				{
+					child = &c;
+					member_indices.push_back(i);
+					break;
+				}
+			}
+			if (!child)
+				return false;
+			local -= child->offset;
+			node = child;
+			break;
+		}
+
+		case Converter::Impl::SBLayoutNode::Kind::Array:
+		{
+			if (byte_size > node->array_stride)
+				return false;
+			uint32_t elem = local / node->array_stride;
+			uint32_t in_elem = local - elem * node->array_stride;
+			const auto &c = node->children[0];
+			if (in_elem + byte_size > c.size)
+				return false;
+			member_indices.push_back(elem);
+			local = in_elem;
+			node = &c;
+			break;
+		}
+
+		case Converter::Impl::SBLayoutNode::Kind::Matrix:
+		{
+			uint32_t esize = node->children[0].size;
+			uint32_t in_col = local % node->array_stride;
+			if (esize == 0 || (in_col % esize) != 0 || in_col + byte_size > node->array_stride ||
+			    byte_size != esize)
+				return false;
+			if (!lane_compatible(node->children[0].type, false))
+				return false;
+			elem_index = local / node->array_stride;
+			comp_index = in_col / esize;
+			leaf = node;
+			return true;
+		}
+
+		case Converter::Impl::SBLayoutNode::Kind::Vector:
+		{
+			uint32_t esize = node->children[0].size;
+			if (esize == 0 || (local % esize) != 0 || local + byte_size > node->size || byte_size != esize)
+				return false;
+			if (!lane_compatible(node->children[0].type, true))
+				return false;
+			comp_index = local / esize;
+			leaf = node;
+			return true;
+		}
+
+		case Converter::Impl::SBLayoutNode::Kind::Scalar:
+		{
+			if (local != 0 || byte_size < node->size)
+				return false;
+			if (!lane_compatible(node->type, true))
+				return false;
+			leaf = node;
+			return true;
+		}
+		}
+	}
+}
+
+bool Converter::Impl::ubo_find_dynamic_window_array(const SBLayoutNode &root, uint32_t window,
+                                                    Vector<uint32_t> &chain, uint32_t &base_reg,
+                                                    const SBLayoutNode *&elem) const
+{
+	chain.clear();
+	elem = nullptr;
+	base_reg = UINT32_MAX;
+
+	// DFS over the member tree, tracking absolute offsets.  A window can be
+	// dynamically indexed when it lands inside an array member whose elements
+	// occupy whole 16-byte registers (cbuffer arrays always do).
+	Vector<const SBLayoutNode *> nodes;
+	Vector<uint32_t> bases;
+	Vector<unsigned> child_indices;
+	nodes.push_back(&root);
+	bases.push_back(0);
+	child_indices.push_back(0);
+
+	while (!nodes.empty())
+	{
+		const SBLayoutNode *node = nodes.back();
+		uint32_t node_base = bases.back();
+		unsigned &child_idx = child_indices.back();
+
+		switch (node->kind)
+		{
+		case SBLayoutNode::Kind::Struct:
+		{
+			if (child_idx >= node->children.size())
+			{
+				nodes.pop_back();
+				bases.pop_back();
+				child_indices.pop_back();
+				if (!chain.empty())
+					chain.pop_back();
+				continue;
+			}
+			const auto &child = node->children[child_idx];
+			uint32_t child_base = node_base + child.offset;
+			if (window * 16 >= child_base && window * 16 + 16 <= child_base + child.size)
+			{
+				unsigned child_index = child_idx;
+				child_idx++;
+				chain.push_back(child_index);
+				nodes.push_back(&child);
+				bases.push_back(child_base);
+				child_indices.push_back(0);
+			}
+			else
+				child_idx++;
+			break;
+		}
+
+		case SBLayoutNode::Kind::Array:
+		{
+			if (node->array_stride == 16 && (node_base % 16) == 0 && node->children.size() == 1 &&
+			    window * 16 + 16 <= node_base + node->array_stride * node->array_count)
+			{
+				base_reg = node_base / 16;
+				elem = &node->children[0];
+				return true;
+			}
+			// An array which does not cover the window cannot contain it.
+			nodes.pop_back();
+			bases.pop_back();
+			child_indices.pop_back();
+			if (!chain.empty())
+				chain.pop_back();
+			break;
+		}
+
+		default:
+			nodes.pop_back();
+			bases.pop_back();
+			child_indices.pop_back();
+			if (!chain.empty())
+				chain.pop_back();
+			break;
+		}
+	}
+	return false;
+}
+
+spv::Id Converter::Impl::convert_member_lane_to_abi(spv::Id value, const SBLayoutNode &leaf,
+                                                    spv::Id member_scalar, spv::Id lane_scalar)
+{
+	if (member_scalar == lane_scalar)
+		return value;
+	auto &builder = spirv_module.get_builder();
+	unsigned member_width = builder.getScalarTypeWidth(member_scalar);
+	unsigned lane_width = builder.getScalarTypeWidth(lane_scalar);
+
+	bool member_is_float = leaf.scalar_class == 8 || leaf.scalar_class == 9 || leaf.scalar_class == 10;
+	bool member_is_signed = hlsl_scalar_class_is_signed(leaf.scalar_class);
+
+	if (member_width == lane_width)
+	{
+		Operation *cast_op = allocate(spv::OpBitcast, lane_scalar);
+		cast_op->add_id(value);
+		add(cast_op);
+		return cast_op->id;
+	}
+	if (member_is_float)
+	{
+		Operation *convert_op = allocate(spv::OpFConvert, lane_scalar);
+		convert_op->add_id(value);
+		add(convert_op);
+		return convert_op->id;
+	}
+	if (member_width < lane_width)
+	{
+		spv::Op op = member_is_signed ? spv::OpSConvert : spv::OpUConvert;
+		Operation *convert_op = allocate(op, lane_scalar);
+		convert_op->add_id(value);
+		add(convert_op);
+		return convert_op->id;
+	}
+	LOGW("Unexpected member lane narrowing in structural cbuffer load.\n");
+	return value;
+}
+
+// The structural representation can only express constant register accesses
+// that land on declared members.  Scan every CBufferLoadLegacy of this
+// cbuffer up front; if any access cannot be resolved, fall back to the
+// windowed block so behavior never changes.
+spv::Id Converter::Impl::try_create_structural_ubo_variable(const llvm::Type *cbv_type, uint32_t range_size,
+                                                            unsigned cbv_size, const String &name,
+                                                            uint32_t cbv_index)
+{
+	auto &builder = spirv_module.get_builder();
+
+	if (range_size != 1)
+		return 0;
+	if (cbv_type->getTypeID() != llvm::Type::TypeID::StructTyID)
+		return 0;
+
+	Converter::Impl::SBLayoutNode root;
+	if (!ubo_build_node(*this, cbv_type, String(), root, 0))
+		return 0;
+
+	unsigned struct_size = root.size;
+	if (cbv_size == 0)
+		return 0;
+	if ((struct_size + 15) / 16 != (cbv_size + 15) / 16)
+		return 0;
+
+	if (!ubo_structural_feasible(*this, bitcode_parser.get_module(), cbv_index, root))
+		return 0;
+
+	// DXC names the block type "type.<CBufferName>".
+	if (!name.empty())
+		root.name = "type." + name;
+
+	UBOTypeBuilder type_builder{*this, ubo_structural_type_cache};
+	spv::Id block_type = type_builder.build(root);
+	if (block_type == 0)
+		return 0;
+	if (type_builder.has_16bit)
+		builder.addCapability(spv::CapabilityUniformAndStorageBuffer16BitAccess);
+	builder.addDecoration(block_type, spv::DecorationBlock);
+
+	spv::Id var_id = create_variable(spv::StorageClassUniform, block_type,
+	                                 name.empty() ? nullptr : name.c_str());
+
+	auto &meta = handle_to_resource_meta[var_id];
+	meta = {};
+	meta.kind = DXIL::ResourceKind::CBuffer;
+	meta.var_id = var_id;
+	meta.storage = spv::StorageClassUniform;
+	meta.ubo_structural = true;
+	meta.ubo_root = std::move(root);
+	return var_id;
+}
+
+
+bool Converter::Impl::build_structured_buffer_layout(const llvm::Type *elem_type, uint32_t declared_stride,
+                                                     StructuredBufferLayout &out)
+{
+	ensure_reflection_type_annotations();
+	out = {};
+	if (!elem_type)
+		return false;
+
+	// Struct elements are reconstructed from the LLVM type; scalar and vector
+	// elements are reconstructed as a single-leaf tree so the resource still
+	// decompiles as a typed StructuredBuffer<T> instead of ByteAddressBuffer.
+	// The class wrapper ("%class.StructuredBuffer<T>" = { T }) has been
+	// unwrapped by the caller.
+	String elem_name = sb_strip_type_name(elem_type);
+	if (elem_type->getTypeID() != llvm::Type::TypeID::StructTyID)
+		elem_name = out.root.name.empty() ? "Element" : out.root.name;
+	if (!sb_build_node(*this, elem_type, elem_name, out.root, 0))
+		return false;
+
+	if (out.root.kind != Converter::Impl::SBLayoutNode::Kind::Struct &&
+	    out.root.kind != Converter::Impl::SBLayoutNode::Kind::Vector &&
+	    out.root.kind != Converter::Impl::SBLayoutNode::Kind::Scalar)
+		return false;
+
+	uint32_t natural_stride = sb_align_up(out.root.size, out.root.align);
+	if (declared_stride != 0 && natural_stride != declared_stride)
+	{
+		LOGW("StructuredBuffer layout mismatch: computed stride %u, declared %u. Falling back to alias views.\n",
+		     natural_stride, declared_stride);
+		return false;
+	}
+
+	out.stride = declared_stride ? declared_stride : natural_stride;
+	out.valid = true;
+	return true;
+}
+
+spv::Id Converter::Impl::create_structured_buffer_view_variable(const StructuredBufferLayout &layout,
+                                                                uint32_t range_size, const String &name,
+                                                                bool read_only)
+{
+	auto &builder = spirv_module.get_builder();
+
+	SBTypeBuilder type_builder{*this, structured_view_type_cache};
+	spv::Id elem_type = type_builder.build(const_cast<SBLayoutNode &>(layout.root));
+	builder.addName(elem_type, layout.root.name.c_str());
+
+	spv::Id runtime_array = builder.makeRuntimeArray(elem_type);
+	builder.addDecoration(runtime_array, spv::DecorationArrayStride, layout.stride);
+
+	String block_name = "type.StructuredBuffer." + layout.root.name;
+	spv::Id block_type = get_struct_type({runtime_array}, 0, block_name.c_str());
+	builder.addMemberDecoration(block_type, 0, spv::DecorationOffset, 0);
+	builder.addDecoration(block_type, spv::DecorationBlock);
+	if (read_only)
+		builder.addMemberDecoration(block_type, 0, spv::DecorationNonWritable);
+
+	spv::Id type_id = block_type;
+	if (range_size != 1)
+	{
+		if (range_size == ~0u)
+			type_id = builder.makeRuntimeArray(block_type);
+		else
+			type_id = builder.makeArrayType(block_type, builder.makeUintConstant(range_size), 0);
+	}
+
+	spv::Id var_id = create_variable(spv::StorageClassStorageBuffer, type_id,
+	                                 name.empty() ? nullptr : name.c_str());
+
+	// SPIRV-Cross renders StructuredBuffer<T> declarations from this marker
+	// when --hlsl-preserve-structured-buffers is enabled.
+	builder.addExtension("SPV_GOOGLE_user_type");
+	String user_type = "structuredbuffer." + layout.root.name;
+	builder.addDecorationString(var_id, spv::DecorationUserTypeGOOGLE, user_type.c_str());
+
+	return var_id;
+}
+
+// Derive the texel component count of an image resource from DXC's LLVM type
+// table (e.g. "%class.RWTexture2D<vector<float, 4> >" holds <4 x float>), so
+// RWTexture2D<int2> maps to Rg32i and RWTexture2D<float4> to Rgba32f, exactly
+// like dxc -spirv output.  Returns 1 when the type cannot be resolved.
+static unsigned get_resource_image_component_count(const llvm::MDNode *resource)
+{
+	if (!resource || resource->getNumOperands() < 2)
+		return 1;
+	auto *cmd = llvm::dyn_cast<llvm::ConstantAsMetadata>(resource->getOperand(1));
+	if (!cmd)
+		return 1;
+	const llvm::Type *ty = cmd->getValue()->getType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::PointerTyID)
+		return 1;
+	ty = ty->getPointerElementType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::StructTyID || ty->getStructNumElements() == 0)
+		return 1;
+	const llvm::Type *member = ty->getStructElementType(0);
+	if (member->getTypeID() == llvm::Type::TypeID::VectorTyID)
+		return member->getVectorNumElements();
+	return 1;
+}
+
+static spv::ImageFormat widen_image_format(spv::ImageFormat format, unsigned count)
+{
+	if (count != 2 && count != 4)
+		return format;
+	switch (format)
+	{
+	case spv::ImageFormatR32f:
+		return count == 2 ? spv::ImageFormatRg32f : spv::ImageFormatRgba32f;
+	case spv::ImageFormatR32i:
+		return count == 2 ? spv::ImageFormatRg32i : spv::ImageFormatRgba32i;
+	case spv::ImageFormatR32ui:
+		return count == 2 ? spv::ImageFormatRg32ui : spv::ImageFormatRgba32ui;
+	default:
+		return format;
+	}
+}
+
+static const llvm::Type *get_structured_buffer_element_llvm_type(const llvm::MDNode *resource)
+{
+	if (!resource || resource->getNumOperands() < 2)
+		return nullptr;
+	auto *cmd = llvm::dyn_cast<llvm::ConstantAsMetadata>(resource->getOperand(1));
+	if (!cmd)
+		return nullptr;
+	const llvm::Type *ty = cmd->getValue()->getType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::PointerTyID)
+		return nullptr;
+	ty = ty->getPointerElementType();
+	// Descriptor arrays declare the handle global as [N x %class.StructuredBuffer<T>].
+	while (ty && ty->getTypeID() == llvm::Type::TypeID::ArrayTyID)
+		ty = ty->getArrayElementType();
+	// "%class.StructuredBuffer<T>" = type { T }.
+	if (ty && ty->getTypeID() == llvm::Type::TypeID::StructTyID && ty->getStructNumElements() == 1)
+		ty = ty->getStructElementType(0);
+	return ty;
+}
+
+static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNode *resource,
+                                        DXIL::ResourceKind resource_kind, spv::StorageClass storage,
+                                        uint32_t stride, const String &name,
+                                        bool read_only, const AccessTracking &tracking,
+                                        bool &full_coverage,
+                                        Converter::Impl::StructuredBufferLayout &out_layout)
+{
+	(void)read_only;
+	(void)name;
+	out_layout = {};
+	full_coverage = false;
+	if (resource_kind != DXIL::ResourceKind::StructuredBuffer || storage != spv::StorageClassStorageBuffer)
+		return false;
+	if (!impl.options.hlsl_friendly || !impl.options.structured_buffer_views)
+		return false;
+	// Dynamic element-offset accesses ("buffer[i] = s") are served by the
+	// component-wise element store/load path, so they do not disqualify the
+	// struct view.  They do prevent full coverage: the alias views remain as
+	// the fallback for accesses the member tree cannot express.
+	if (tracking.has_structured_dynamic_offset &&
+	    tracking.structured_dynamic_access_size > stride)
+		return false;
+	if (tracking.structured_accesses.empty() && !tracking.has_structured_dynamic_offset)
+		return false;
+	if (stride == 0)
+		return false;
+	// Sparse feedback and atomics cannot be expressed through member accesses.
+	if (tracking.has_buffer_sparse_feedback || tracking.has_atomic)
+		return false;
+
+	const llvm::Type *elem = get_structured_buffer_element_llvm_type(resource);
+	if (!elem)
+		return false;
+
+	// Non-struct elements have no annotation names; the resource name names
+	// the single-leaf tree (used for the UserTypeGOOGLE marker).
+	out_layout.root.name = name;
+
+		if (!impl.build_structured_buffer_layout(elem, stride, out_layout))
+	{
+		// DXC -enable-16bit-types stores 16-bit members at their native width;
+		// when the declared stride only matches a native-width layout, retry
+		// with native 16-bit packing so the member tree mirrors the buffer.
+		if (!impl.execution_mode_meta.native_16bit_operations)
+		{
+			impl.execution_mode_meta.native_16bit_operations = true;
+			bool ok = impl.build_structured_buffer_layout(elem, stride, out_layout);
+			impl.execution_mode_meta.native_16bit_operations = false;
+			if (!ok)
+				return false;
+		}
+		else
+			return false;
+	}
+
+	// Scalar/vector elements have no field annotations of their own; their
+	// scalar class (signedness, 16/64-bit) lives in the wrapper buffer type's
+	// "h" field annotation.  LLVM bitcode cannot distinguish int from uint.
+	if (out_layout.root.kind != Converter::Impl::SBLayoutNode::Kind::Struct)
+	{
+		if (resource && resource->getNumOperands() >= 2)
+		{
+			if (auto *cmd = llvm::dyn_cast<llvm::ConstantAsMetadata>(resource->getOperand(1)))
+			{
+				const llvm::Type *wrapper = cmd->getValue()->getType();
+				while (wrapper && wrapper->getTypeID() == llvm::Type::TypeID::ArrayTyID)
+					wrapper = wrapper->getArrayElementType();
+				if (wrapper && wrapper->getTypeID() == llvm::Type::TypeID::PointerTyID)
+					wrapper = wrapper->getPointerElementType();
+				const llvm::MDNode *annot =
+				    find_reflection_type_annotation(impl.reflection_type_annotations, wrapper, 0);
+				if (annot && annot->getNumOperands() >= 2)
+				{
+					if (auto *candidate = llvm::dyn_cast<llvm::MDNode>(annot->getOperand(1)))
+					{
+						HLSLFieldAnnotation field = parse_field_annotation(candidate);
+						sb_apply_scalar_class(out_layout.root, field.scalar_class, field.matrix_major);
+					}
+				}
+			}
+		}
+	}
+
+	// Metadata names are optional; without them spirv-cross cannot render
+	// field names and the reconstruction loses most of its value.  Only
+	// struct elements carry fields.
+	if (out_layout.root.kind == Converter::Impl::SBLayoutNode::Kind::Struct &&
+	    impl.reflection_type_annotations.empty())
+		return false;
+
+	// If every tracked access maps onto struct members (a single member or a
+	// range of adjacent whole leaves), the struct view alone covers the
+	// resource and the scalar alias views become dead weight.  The check must
+	// use the exact same decomposition as the emitter, otherwise an access the
+	// emitter cannot express would fall back to flat scalar chains rooted at
+	// the struct view, which is invalid SPIR-V.
+	full_coverage = !tracking.has_structured_dynamic_offset;
+	for (auto &access : tracking.structured_accesses)
+	{
+		if (access.offset + access.size > stride)
+			return false;
+		Vector<Vector<uint32_t>> chunk_indices;
+		Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
+		if (!structured_resolve_span(out_layout.root, access.offset, access.size, chunk_indices, chunk_leaves))
+			full_coverage = false;
+	}
+
+	return true;
+}
+
 static const char *convert_component_type_to_str(DXIL::ComponentType type)
 {
 	switch (type)
@@ -548,7 +2606,10 @@ spv::Id Converter::Impl::create_bindless_heap_variable(const BindlessInfo &info)
 					storage = spv::StorageClassUniformConstant;
 				}
 			}
-			else if (info.descriptor_type == VulkanDescriptorType::SSBO)
+			else if (info.descriptor_type == VulkanDescriptorType::SSBO ||
+			         (info.descriptor_type == VulkanDescriptorType::Identity &&
+			          (info.kind == DXIL::ResourceKind::StructuredBuffer ||
+			           info.kind == DXIL::ResourceKind::RawBuffer)))
 			{
 				RawType raw_type = raw_component_type_to_type(info.component);
 				unsigned bits = raw_component_type_to_bits(info.component);
@@ -632,7 +2693,10 @@ spv::Id Converter::Impl::create_bindless_heap_variable(const BindlessInfo &info)
 
 				storage = spv::StorageClassStorageBuffer;
 			}
-			else if (info.descriptor_type == VulkanDescriptorType::SSBO)
+			else if (info.descriptor_type == VulkanDescriptorType::SSBO ||
+			         (info.descriptor_type == VulkanDescriptorType::Identity &&
+			          (info.kind == DXIL::ResourceKind::StructuredBuffer ||
+			           info.kind == DXIL::ResourceKind::RawBuffer)))
 			{
 				RawType raw_type = raw_component_type_to_type(info.component);
 				unsigned bits = raw_component_type_to_bits(info.component);
@@ -1121,16 +3185,19 @@ bool Converter::Impl::analyze_aliased_access(const AccessTracking &tracking,
 	if (raw_access_16bit &&
 	    descriptor_type != VulkanDescriptorType::SSBO &&
 	    descriptor_type != VulkanDescriptorType::UBO &&
-	    descriptor_type != VulkanDescriptorType::BufferDeviceAddress)
+	    descriptor_type != VulkanDescriptorType::BufferDeviceAddress &&
+	    descriptor_type != VulkanDescriptorType::Identity)
 	{
-		LOGE("Raw 16-bit load-store was used, which must be implemented with SSBO, UBO or BDA.\n");
+		LOGE("Raw 16-bit load-store was used (descriptor_type %d), which must be implemented with SSBO, UBO or BDA.\n",
+		     int(descriptor_type));
 		return false;
 	}
 
 	if (raw_access_64bit &&
 	    descriptor_type != VulkanDescriptorType::SSBO &&
 	    descriptor_type != VulkanDescriptorType::UBO &&
-	    descriptor_type != VulkanDescriptorType::BufferDeviceAddress)
+	    descriptor_type != VulkanDescriptorType::BufferDeviceAddress &&
+	    descriptor_type != VulkanDescriptorType::Identity)
 	{
 		LOGE("Raw 64-bit load-store was used, which must be implemented with SSBO, UBO or BDA.\n");
 		return false;
@@ -1404,9 +3471,17 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 		}
 
 		AliasedAccess aliased_access;
+		// Identity bindings for structured/byte address buffers are emitted as
+		// SSBOs (matching DXC), so the alias analysis must agree.
+		VulkanDescriptorType analyze_descriptor_type =
+		    vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::Identity &&
+		    (resource_kind == DXIL::ResourceKind::StructuredBuffer ||
+		     resource_kind == DXIL::ResourceKind::RawBuffer) ?
+		    VulkanDescriptorType::SSBO :
+		    vulkan_binding.buffer_binding.descriptor_type;
 		if (!analyze_aliased_access(access_meta,
 		                            need_resource_remapping ?
-		                            vulkan_binding.buffer_binding.descriptor_type :
+		                            analyze_descriptor_type :
 		                            VulkanDescriptorType::BufferDeviceAddress, aliased_access))
 		{
 			return false;
@@ -1613,10 +3688,15 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 						type_id = builder.makeArrayType(type_id, builder.makeUintConstant(range_size), 0);
 				}
 			}
-			else if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO)
+			else if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO ||
+			         (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::Identity &&
+			          (resource_kind == DXIL::ResourceKind::StructuredBuffer ||
+			           resource_kind == DXIL::ResourceKind::RawBuffer)))
 			{
 				storage = spv::StorageClassStorageBuffer;
-				// Defer typing the SSBOs.
+				// Defer typing the SSBOs. DXC always models structured and byte
+				// address buffers as storage buffers; Identity bindings with
+				// buffer kinds are therefore SSBOs as well.
 			}
 			else if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::InputAttachment)
 			{
@@ -1659,8 +3739,19 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 
 			auto &ref = srv_index_to_reference[index];
 
+			// Faithful StructuredBuffer reconstruction: try to build the layout
+			// up front.  When every tracked access maps onto a struct member,
+			// the struct-typed SSBO replaces the scalar alias views entirely.
+			spv::Id structured_view_var_id = 0;
+			Converter::Impl::StructuredBufferLayout sb_layout;
+			bool sb_full_coverage = false;
+			bool sb_valid = emit_structured_buffer_view(*this, srv, resource_kind, storage, stride, name, true,
+			                                            access_meta, sb_full_coverage, sb_layout);
+
 			if (type_id)
 				ref.var_id = create_variable(storage, type_id, name.empty() ? nullptr : name.c_str());
+			else if (sb_valid && sb_full_coverage)
+				ref.var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, true);
 			else if (aliased_access.requires_alias_decoration)
 				ref.var_alias_group = create_raw_ssbo_variable_alias_group(aliased_access.raw_declarations, range_size, name);
 			else
@@ -1675,7 +3766,12 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 			const auto decorate_variable = [&](spv::Id id) {
 				builder.addDecoration(id, spv::DecorationDescriptorSet, vulkan_binding.buffer_binding.descriptor_set);
 				builder.addDecoration(id, spv::DecorationBinding, vulkan_binding.buffer_binding.binding);
-				if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO)
+				bool srv_readonly_ssbo =
+				    vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO ||
+				    (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::Identity &&
+				     (resource_kind == DXIL::ResourceKind::StructuredBuffer ||
+				      resource_kind == DXIL::ResourceKind::RawBuffer));
+				if (srv_readonly_ssbo)
 				{
 					// Make it crystal clear this is a read-only SSBO which cannot observe changed from other SSBO writes.
 					// Do not emit Aliased here even for type aliases
@@ -1696,7 +3792,22 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 			for (auto &var : ref.var_alias_group)
 				decorate_variable(var.var_id);
 
-			ref.aliased = aliased_access.requires_alias_decoration;
+			if (sb_valid && sb_full_coverage)
+			{
+				// The struct view is the primary variable.
+				structured_view_var_id = ref.var_id;
+				structured_layouts[structured_view_var_id] = std::move(sb_layout);
+			}
+			else if (sb_valid)
+			{
+				// Partial coverage: emit a struct-typed view alongside the alias
+				// views so constant-offset accesses can hit the actual members.
+				structured_view_var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, true);
+				decorate_variable(structured_view_var_id);
+				structured_layouts[structured_view_var_id] = std::move(sb_layout);
+			}
+
+			ref.aliased = aliased_access.requires_alias_decoration && !sb_full_coverage;
 			ref.base_resource_is_array = range_size != 1;
 			ref.stride = stride;
 			ref.resource_kind = resource_kind;
@@ -1722,6 +3833,8 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 					meta.component_type = aliased_access.primary_component_type;
 					meta.raw_component_vecsize = aliased_access.primary_raw_vecsize;
 				}
+				meta.structured_layout_valid = structured_view_var_id != 0;
+				meta.structured_view_var_id = structured_view_var_id;
 			}
 
 			for (auto &var : ref.var_alias_group)
@@ -1735,6 +3848,8 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 				meta.var_id = var.var_id;
 				meta.storage = storage;
 				ref.force_scalar_alignment = force_scalar_alignment;
+				meta.structured_layout_valid = structured_view_var_id != 0;
+				meta.structured_view_var_id = structured_view_var_id;
 			}
 		}
 	}
@@ -1972,6 +4087,19 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 		if (!get_uav_image_format(resource_kind, actual_component_type, access_meta, format))
 			return false;
 
+		// Match DXC's storage image formats: the texel component count comes
+		// from the declared HLSL texture type, not just the component type tag.
+		unsigned texel_components = get_resource_image_component_count(uav);
+		if (texel_components != 1)
+		{
+			spv::ImageFormat widened = widen_image_format(format, texel_components);
+			if (widened != format)
+			{
+				format = widened;
+				builder.addCapability(spv::CapabilityStorageImageExtendedFormats);
+			}
+		}
+
 		DescriptorTableEntry local_table_entry = {};
 		int local_root_signature_entry = get_local_root_signature_entry(
 		    ResourceClass::UAV, bind_space, bind_register, local_table_entry);
@@ -2028,9 +4156,17 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 		bool force_scalar_alignment = vulkan_binding.buffer_binding.force_scalar_alignment;
 
 		AliasedAccess aliased_access;
+		// Identity bindings for structured/byte address buffers are emitted as
+		// SSBOs (matching DXC), so the alias analysis must agree.
+		VulkanDescriptorType analyze_descriptor_type =
+		    vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::Identity &&
+		    (resource_kind == DXIL::ResourceKind::StructuredBuffer ||
+		     resource_kind == DXIL::ResourceKind::RawBuffer) ?
+		    VulkanDescriptorType::SSBO :
+		    vulkan_binding.buffer_binding.descriptor_type;
 		if (!analyze_aliased_access(access_meta,
 		                            need_resource_remapping ?
-		                            vulkan_binding.buffer_binding.descriptor_type :
+		                            analyze_descriptor_type :
 		                            VulkanDescriptorType::BufferDeviceAddress, aliased_access))
 		{
 			return false;
@@ -2337,7 +4473,18 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 			Vector<RawDeclarationVariable> var_alias_group;
 			spv::StorageClass storage;
 
-			if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO)
+			// Faithful StructuredBuffer reconstruction: try to build the layout
+			// up front.  When every tracked access maps onto a struct member,
+			// the struct-typed SSBO replaces the scalar alias views entirely.
+			spv::Id structured_view_var_id = 0;
+			Converter::Impl::StructuredBufferLayout sb_layout;
+			bool sb_full_coverage = false;
+			bool sb_valid = false;
+
+			if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO ||
+			    (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::Identity &&
+			     (resource_kind == DXIL::ResourceKind::StructuredBuffer ||
+			      resource_kind == DXIL::ResourceKind::RawBuffer)))
 			{
 				// TODO: Consider implementing aliased buffers which all refer to the same buffer,
 				// but which can exploit alignment per-instruction.
@@ -2348,7 +4495,11 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 
 				storage = spv::StorageClassStorageBuffer;
 
-				if (aliased_access.requires_alias_decoration)
+				sb_valid = emit_structured_buffer_view(*this, uav, resource_kind, storage, stride, name,
+				                                       false, access_meta, sb_full_coverage, sb_layout);
+				if (sb_valid && sb_full_coverage)
+					var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false);
+				else if (aliased_access.requires_alias_decoration)
 					var_alias_group = create_raw_ssbo_variable_alias_group(aliased_access.raw_declarations, range_size, name);
 				else
 				{
@@ -2385,7 +4536,7 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 			auto &ref = uav_index_to_reference[index];
 			ref.var_id = var_id;
 			ref.var_alias_group = std::move(var_alias_group);
-			ref.aliased = aliased_access.requires_alias_decoration;
+			ref.aliased = aliased_access.requires_alias_decoration && !sb_full_coverage;
 			ref.stride = stride;
 			ref.coherent = globally_coherent;
 			ref.rov = is_rov;
@@ -2415,6 +4566,21 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				decorate_variable(var_id);
 			for (auto &var : ref.var_alias_group)
 				decorate_variable(var.var_id);
+
+			if (sb_valid && sb_full_coverage)
+			{
+				// The struct view is the primary variable.
+				structured_view_var_id = var_id;
+				structured_layouts[structured_view_var_id] = std::move(sb_layout);
+			}
+			else if (sb_valid)
+			{
+				// Partial coverage: emit a struct-typed view alongside the alias
+				// views so constant-offset accesses can hit the actual members.
+				structured_view_var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false);
+				decorate_variable(structured_view_var_id);
+				structured_layouts[structured_view_var_id] = std::move(sb_layout);
+			}
 
 			spv::Id counter_var_id = 0;
 			if (has_counter)
@@ -2485,6 +4651,8 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 					meta.component_type = aliased_access.primary_component_type;
 					meta.raw_component_vecsize = aliased_access.primary_raw_vecsize;
 				}
+				meta.structured_layout_valid = structured_view_var_id != 0;
+				meta.structured_view_var_id = structured_view_var_id;
 			}
 
 			for (auto &var : ref.var_alias_group)
@@ -2499,6 +4667,8 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				meta.raw_component_vecsize = var.declaration.vecsize;
 				meta.vkmm = vkmm;
 				ref.force_scalar_alignment = force_scalar_alignment;
+				meta.structured_layout_valid = structured_view_var_id != 0;
+				meta.structured_view_var_id = structured_view_var_id;
 			}
 		}
 	}
@@ -2508,6 +4678,15 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 
 bool Converter::Impl::emit_cbvs(const llvm::MDNode *cbvs, const llvm::MDNode *refl)
 {
+	// Recover real cbuffer field names from the reflection (STAT) bitcode.
+	if (reflection_type_annotations.empty() && bitcode_reflection_parser)
+	{
+		auto &reflection_module = bitcode_reflection_parser->get_module();
+		if (auto *named = reflection_module.getNamedMetadata("dx.typeAnnotations"))
+			for (unsigned i = 0; i < named->getNumOperands(); i++)
+				if (auto *table = llvm::dyn_cast<llvm::MDNode>(named->getOperand(i)))
+					parse_reflection_annotation_table(table, reflection_type_annotations);
+	}
 	auto &builder = spirv_module.get_builder();
 	unsigned num_cbvs = cbvs->getNumOperands();
 
@@ -2720,7 +4899,56 @@ bool Converter::Impl::emit_cbvs(const llvm::MDNode *cbvs, const llvm::MDNode *re
 		{
 			auto &ref = cbv_index_to_reference[index];
 
-			if (aliased_access.requires_alias_decoration)
+			// HLSL-friendly path: rebuild the block from the LLVM struct type
+			// DXC emitted for this cbuffer, preserving the field layout and
+			// emitting OpMemberName, so spirv-cross decompiles it back to a
+			// normal cbuffer declaration instead of failing on packing rules.
+			spv::Id hlsl_friendly_var = 0;
+			// Dynamic register indices cannot index struct members in SPIR-V,
+			// Dynamic cbuffer loads are handled with a window select chain and
+			// dynamic GEPs fall through to the raw alias path, both of which
+			// coexist with the structured block.
+			if (options.hlsl_friendly)
+			{
+				const llvm::Type *cbv_llvm_type = nullptr;
+				if (const auto *variable = llvm::dyn_cast<llvm::ConstantAsMetadata>(cbv->getOperand(1)))
+				{
+					const llvm::Value *val = variable->getValue();
+
+					// Modern DXIL (createHandle path) uses "<type>* undef" here,
+					// older output uses a global variable (possibly bitcasted).
+					while (val && !cbv_llvm_type)
+					{
+						if (const auto *undef = llvm::dyn_cast<llvm::UndefValue>(val))
+						{
+							cbv_llvm_type = undef->getType()->getPointerElementType();
+							break;
+						}
+
+						const auto *global = llvm::dyn_cast<llvm::GlobalVariable>(val);
+						if (global)
+						{
+							cbv_llvm_type = global->getType()->getPointerElementType();
+							break;
+						}
+
+						auto *constexpr_op = llvm::dyn_cast<llvm::ConstantExpr>(val);
+						val = nullptr;
+						if (constexpr_op && constexpr_op->getOpcode() == llvm::UnaryOperator::BitCast)
+							val = constexpr_op->getOperand(0);
+					}
+				}
+
+				if (cbv_llvm_type)
+					hlsl_friendly_var = create_hlsl_friendly_ubo_variable(cbv, cbv_llvm_type, range_size,
+					                                                      cbv_size, name, index);
+			}
+
+			if (hlsl_friendly_var)
+			{
+				ref.var_id = hlsl_friendly_var;
+			}
+			else if (aliased_access.requires_alias_decoration)
 			{
 				ref.var_alias_group = create_ubo_variable_alias_group(
 						aliased_access.raw_declarations, range_size, name,
@@ -2740,10 +4968,16 @@ bool Converter::Impl::emit_cbvs(const llvm::MDNode *cbvs, const llvm::MDNode *re
 			if (range_size != 1 && !var_meta.is_lib_variable)
 				ref.base_offset = -bind_register;
 
+			// For the HLSL-friendly structured block the meta (incl. window
+			// layout) was populated by create_hlsl_friendly_ubo_variable;
+			// only fill in the missing fields instead of resetting it.
 			if (ref.var_id)
 			{
 				auto &meta = handle_to_resource_meta[ref.var_id];
-				meta = {};
+				// Structural cbuffers carry their member tree in the meta;
+				// only blank metas (no windows, no tree) are reset here.
+				if (meta.hlsl_windows.empty() && !meta.ubo_structural)
+					meta = {};
 				meta.kind = ref.resource_kind;
 				meta.var_id = ref.var_id;
 				meta.storage = spv::StorageClassUniform;
@@ -4155,7 +6389,7 @@ spv::Id Converter::Impl::get_id_for_constant(const llvm::Constant *constant, uns
 		else if (auto *vec = llvm::dyn_cast<llvm::ConstantDataVector>(constant))
 		{
 			constituents.reserve(vec->getType()->getVectorNumElements());
-			for (unsigned i = 0; i < vec->getNumElements(); i++)
+			for (unsigned i = 0; i < vec->getType()->getVectorNumElements(); i++)
 			{
 				llvm::Constant *c = vec->getElementAsConstant(i);
 				if (const auto *undef = llvm::dyn_cast<llvm::UndefValue>(c))
@@ -10184,6 +12418,14 @@ void Converter::Impl::set_option(const OptionBase &cap)
 	{
 		auto &c = static_cast<const OptionConservativeSSBOVectorization &>(cap);
 		options.conservative_ssbo_vectorization = c.enabled;
+		break;
+	}
+
+	case Option::HLSLFriendly:
+	{
+		auto &c = static_cast<const OptionHLSLFriendly &>(cap);
+		options.hlsl_friendly = c.enabled;
+		options.structured_buffer_views = c.enabled;
 		break;
 	}
 

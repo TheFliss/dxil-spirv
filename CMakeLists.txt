@@ -99,7 +99,7 @@ add_library(dxil-converter STATIC
         opcodes/opcodes_llvm_builtins.hpp opcodes/opcodes_llvm_builtins.cpp
         opcodes/opcodes_dxil_builtins.hpp opcodes/opcodes_dxil_builtins.cpp)
 set_target_properties(dxil-converter PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(dxil-converter PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(dxil-converter PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/util ${CMAKE_CURRENT_SOURCE_DIR}/opcodes)
 target_compile_options(dxil-converter PRIVATE ${DXIL_SPV_CXX_FLAGS})
 target_link_libraries(dxil-converter PRIVATE dxil-debug external::llvm dxil-utils)
 
@@ -147,6 +147,7 @@ endif()
 
 if (DXIL_SPIRV_CLI)
     add_executable(dxil-spirv dxil_spirv.cpp)
+    target_include_directories(dxil-spirv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/util ${CMAKE_CURRENT_SOURCE_DIR}/opcodes ${CMAKE_CURRENT_SOURCE_DIR}/third_party/spirv-headers/include)
     add_executable(dxil-extract dxil_extract.cpp)
     target_link_libraries(dxil-spirv PRIVATE dxil-spirv-c-shared cli-parser SPIRV-Tools-static spirv-cross-c dxil-debug)
     target_compile_options(dxil-spirv PRIVATE ${DXIL_SPV_CXX_FLAGS})

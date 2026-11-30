@@ -34,6 +34,20 @@ struct BufferAccessInfo
 	unsigned raw_vec_size;
 };
 
+// Walks a reconstructed StructuredBuffer layout tree and produces the access
+// chain indices which reach a member at (byte_offset, size).  Shared with the
+// resource emission code which checks whether alias views can be dropped.
+bool structured_member_resolve(const Converter::Impl::SBLayoutNode &node, uint32_t offset, uint32_t size,
+                               Vector<uint32_t> &indices, const Converter::Impl::SBLayoutNode **leaf);
+
+// Decomposes a byte range inside the element into a sequence of whole layout
+// leaves which exactly tile the range.  Used both by the rawBuffer load/store
+// emitters and by the coverage analysis which decides whether the struct view
+// can replace the scalar alias views entirely.
+bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t offset, uint32_t size,
+                             Vector<Vector<uint32_t>> &chunk_indices,
+                             Vector<const Converter::Impl::SBLayoutNode *> &chunk_leaves);
+
 bool emit_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, bool is_vector);
 template <bool is_vector>
 inline bool emit_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)

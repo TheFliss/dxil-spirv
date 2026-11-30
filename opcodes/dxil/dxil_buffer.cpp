@@ -1451,6 +1451,603 @@ static bool emit_physical_buffer_store_instruction(Converter::Impl &impl, const 
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Faithful StructuredBuffer member access.
+//
+// When DXC's element struct survived layout reconstruction (meta.structured_
+// layout_valid), rawBufferLoad/Store with a constant elementOffset is lowered
+// to an access-chain into the actual struct member, mirroring the SPIR-V DXC
+// itself emits for -spirv output.  Anything that does not map onto a member
+// falls back to the scalar alias views below.
+// ---------------------------------------------------------------------------
+
+bool structured_member_resolve(const Converter::Impl::SBLayoutNode &node, uint32_t offset, uint32_t size,
+                               Vector<uint32_t> &indices,
+                               const Converter::Impl::SBLayoutNode **leaf)
+{
+	switch (node.kind)
+	{
+	case Converter::Impl::SBLayoutNode::Kind::Scalar:
+	case Converter::Impl::SBLayoutNode::Kind::Vector:
+		if (offset == 0 && size == node.size)
+		{
+			*leaf = &node;
+			return true;
+		}
+		return false;
+
+	case Converter::Impl::SBLayoutNode::Kind::Array:
+	{
+		if (node.array_stride == 0 || (offset % node.array_stride) != 0)
+			return false;
+		uint32_t index = offset / node.array_stride;
+		if (index >= node.array_count)
+			return false;
+		indices.push_back(index);
+		if (structured_member_resolve(node.children[0], offset - index * node.array_stride, size, indices, leaf))
+			return true;
+		indices.pop_back();
+		return false;
+	}
+
+	case Converter::Impl::SBLayoutNode::Kind::Struct:
+		for (unsigned i = 0; i < node.children.size(); i++)
+		{
+			const auto &child = node.children[i];
+			if (offset < child.offset || offset >= child.offset + child.size)
+				continue;
+			indices.push_back(i);
+			if (structured_member_resolve(child, offset - child.offset, size, indices, leaf))
+				return true;
+			indices.pop_back();
+		}
+		return false;
+	}
+
+	return false;
+}
+
+// Find the layout leaf node which starts exactly at the absolute byte offset
+// (relative to the element root).  Leaves have fixed granularity: a hit in the
+// middle of a vector leaf is not expressible as a member access.
+static bool structured_resolve_leaf_at_abs(const Converter::Impl::SBLayoutNode &node, uint32_t node_base,
+                                           uint32_t target, Vector<uint32_t> &indices,
+                                           uint32_t &leaf_base, const Converter::Impl::SBLayoutNode **leaf)
+{
+	switch (node.kind)
+	{
+	case Converter::Impl::SBLayoutNode::Kind::Scalar:
+	case Converter::Impl::SBLayoutNode::Kind::Vector:
+		if (target == node_base)
+		{
+			*leaf = &node;
+			leaf_base = node_base;
+			return true;
+		}
+		return false;
+
+	case Converter::Impl::SBLayoutNode::Kind::Array:
+	{
+		if (node.array_stride == 0)
+			return false;
+		uint32_t rel = target - node_base;
+		if (rel >= node.array_stride * node.array_count)
+			return false;
+		uint32_t idx = rel / node.array_stride;
+		indices.push_back(idx);
+		if (structured_resolve_leaf_at_abs(node.children[0], node_base + idx * node.array_stride, target,
+		                                   indices, leaf_base, leaf))
+			return true;
+		indices.pop_back();
+		return false;
+	}
+
+	case Converter::Impl::SBLayoutNode::Kind::Struct:
+		for (unsigned i = 0; i < node.children.size(); i++)
+		{
+			const auto &child = node.children[i];
+			uint32_t child_base = node_base + child.offset;
+			if (target < child_base || target >= child_base + child.size)
+				continue;
+			indices.push_back(i);
+			if (structured_resolve_leaf_at_abs(child, child_base, target, indices, leaf_base, leaf))
+				return true;
+			indices.pop_back();
+		}
+		return false;
+
+	default:
+		return false;
+	}
+}
+
+// Decompose a byte range inside the element into a sequence of whole leaves
+// which exactly tile [offset, offset + size).  This lets a rawBuffer access
+// span several adjacent members (e.g. a vec4 load covering two float2 rows of
+// a matrix member) while still keeping every access a true member access.
+bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t offset, uint32_t size,
+                                    Vector<Vector<uint32_t>> &chunk_indices,
+                                    Vector<const Converter::Impl::SBLayoutNode *> &chunk_leaves)
+{
+	chunk_indices.clear();
+	chunk_leaves.clear();
+
+	uint32_t cursor = offset;
+	uint32_t end = offset + size;
+	while (cursor < end)
+	{
+		Vector<uint32_t> indices;
+		uint32_t leaf_base = 0;
+		const Converter::Impl::SBLayoutNode *leaf = nullptr;
+		if (!structured_resolve_leaf_at_abs(root, 0, cursor, indices, leaf_base, &leaf))
+			return false;
+		// The range must start on a leaf boundary and never stop mid-leaf.
+		if (leaf_base != cursor || cursor + leaf->size > end)
+			return false;
+		chunk_indices.push_back(std::move(indices));
+		chunk_leaves.push_back(leaf);
+		cursor += leaf->size;
+	}
+	return !chunk_leaves.empty();
+}
+
+static bool structured_member_resolve_access(Converter::Impl &impl, const Converter::Impl::ResourceMeta &meta,
+                                             const llvm::CallInst *instruction, uint32_t byte_offset,
+                                             uint32_t size, Vector<uint32_t> &member_indices,
+                                             const Converter::Impl::SBLayoutNode **out_leaf)
+{
+	auto itr = impl.structured_layouts.find(meta.structured_view_var_id);
+	if (meta.structured_view_var_id == 0 || itr == impl.structured_layouts.end())
+		return false;
+	auto &layout = itr->second;
+
+	if (byte_offset >= layout.stride)
+		return false;
+
+	const Converter::Impl::SBLayoutNode *leaf = nullptr;
+	if (!structured_member_resolve(layout.root, byte_offset, size, member_indices, &leaf))
+		return false;
+
+	*out_leaf = leaf;
+	return true;
+}
+
+// Start a member access chain.  Member chains must root at the struct-typed
+// view variable (meta.structured_view_var_id), never at the scalar alias view
+// the handle resolves to; indexing member indices into a flat scalar view
+// would produce invalid SPIR-V.  Arrayed (non-bindless) resources were indexed
+// into a per-element pointer by the handle stage; re-base the chain onto the
+// array variable so one flat access chain (var, array index, 0, element,
+// members...) is emitted, exactly like DXC -spirv.  This keeps the decompiled
+// HLSL free of the unnamed wrapper member (._m0) the intermediate pointer
+// would otherwise produce.
+static void structured_chain_base(Converter::Impl &impl, const Converter::Impl::ResourceMeta &meta,
+                                  spv::Id handle_ptr_id, spv::Id &base_id, spv::Id &array_index_id)
+{
+	base_id = handle_ptr_id;
+	array_index_id = 0;
+	auto itr = impl.array_handle_rebase.find(handle_ptr_id);
+	if (itr != impl.array_handle_rebase.end())
+	{
+		base_id = itr->second.first;
+		array_index_id = itr->second.second;
+	}
+
+	// The member tree lives on the struct view; the alias view the handle
+	// points at has a completely different (flat scalar) structure.
+	if (meta.structured_layout_valid && meta.structured_view_var_id != 0)
+		base_id = meta.structured_view_var_id;
+}
+
+static bool try_emit_structured_member_load(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                            const Converter::Impl::ResourceMeta &meta, bool is_vector)
+{
+	if (!meta.structured_layout_valid)
+		return false;
+
+	auto &builder = impl.builder();
+
+	// Sparse feedback cannot be expressed through member accesses.
+	auto &access_meta = impl.llvm_composite_meta[instruction];
+	if (!is_vector && (access_meta.access_mask & (1u << 4)) != 0)
+		return false;
+
+	auto *result_component = get_composite_element_type(instruction->getType());
+	spv::Op value_cast_op = spv::OpNop;
+	spv::Id physical_type_id = 0;
+	get_physical_load_store_cast_info(impl, result_component, physical_type_id, value_cast_op);
+	if (value_cast_op != spv::OpNop)
+		return false;
+
+	unsigned vecsize;
+	if (is_vector)
+		vecsize = get_composite_element_count(instruction->getType());
+	else
+	{
+		uint32_t mask;
+		if (!get_constant_operand(instruction, 4, &mask))
+			return false;
+		mask &= 0xf;
+		mask |= mask >> 1u;
+		mask |= mask >> 2u;
+		if (!mask)
+			return false;
+		vecsize = access_mask_to_vecsize(mask);
+	}
+
+	uint32_t byte_offset;
+	if (!get_constant_operand(instruction, 3, &byte_offset))
+		return false;
+
+	uint32_t scalar_bytes = unsigned(builder.getScalarTypeWidth(physical_type_id)) / 8;
+	uint32_t access_bytes = scalar_bytes * vecsize;
+
+	// Decompose the access into whole layout leaves.  A single leaf covering
+	// the entire access loads directly; a range spanning adjacent members
+	// (e.g. a vec4 load over two matrix rows) loads each leaf and
+	// OpCompositeConstructs the result.
+	Vector<Vector<uint32_t>> chunk_indices;
+	Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
+	{
+		auto itr = impl.structured_layouts.find(meta.structured_view_var_id);
+		if (meta.structured_view_var_id == 0 || itr == impl.structured_layouts.end())
+			return false;
+		auto &layout = itr->second;
+		if (byte_offset + access_bytes > layout.stride)
+			return false;
+		if (!structured_resolve_span(layout.root, byte_offset, access_bytes, chunk_indices, chunk_leaves))
+			return false;
+	}
+
+	for (auto *leaf : chunk_leaves)
+	{
+		uint32_t leaf_scalar_bytes = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ?
+		                             leaf->size / leaf->vector_count : leaf->size;
+		// The member must be as wide as the requested access, and the scalar
+		// widths must agree so the load can be bitcast to the result type.
+		if (leaf_scalar_bytes != scalar_bytes)
+			return false;
+	}
+
+	spv::Id target_type = vecsize > 1 ? builder.makeVectorType(physical_type_id, vecsize) : physical_type_id;
+
+	spv::Id index_id = impl.get_id_for_value(instruction->getOperand(2));
+
+	emit_buffer_synchronization_validation(impl, instruction, BDAOperation::Load, is_vector);
+
+	spv::Id chain_base_id, chain_array_index_id;
+	structured_chain_base(impl, meta, impl.get_id_for_value(instruction->getOperand(1)),
+	                      chain_base_id, chain_array_index_id);
+
+	// When the struct view is the only variable (full coverage) there is no
+	// alias fallback; an inexpressible access would silently emit an invalid
+	// flat chain, so fail the conversion instead.
+
+	Vector<spv::Id> chunk_values;
+	chunk_values.reserve(chunk_leaves.size());
+	unsigned scalar_cursor = 0;
+	for (unsigned c = 0; c < chunk_leaves.size(); c++)
+	{
+		auto *leaf = chunk_leaves[c];
+		unsigned count = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ? leaf->vector_count : 1u;
+		spv::Id chunk_target = count > 1 ? builder.makeVectorType(physical_type_id, count) : physical_type_id;
+
+		Operation *chain_op = impl.allocate(
+				spv::OpAccessChain, builder.makePointer(spv::StorageClassStorageBuffer, leaf->type_id));
+		chain_op->add_id(chain_base_id);
+		if (chain_array_index_id)
+			chain_op->add_id(chain_array_index_id);
+		chain_op->add_id(builder.makeUintConstant(0));
+		chain_op->add_id(index_id);
+		for (auto idx : chunk_indices[c])
+			chain_op->add_id(builder.makeUintConstant(idx));
+		impl.add(chain_op);
+
+		if (meta.non_uniform)
+			builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
+
+		Operation *load_op = impl.allocate(spv::OpLoad, leaf->type_id);
+		load_op->add_id(chain_op->id);
+		add_vkmm_access_qualifiers(impl, load_op, meta.vkmm);
+		impl.add(load_op, meta.rov);
+
+		spv::Id value = load_op->id;
+		if (chunk_target != leaf->type_id)
+		{
+			Operation *cast_op = impl.allocate(spv::OpBitcast, chunk_target);
+			cast_op->add_id(load_op->id);
+			impl.add(cast_op);
+			value = cast_op->id;
+		}
+		chunk_values.push_back(value);
+		scalar_cursor += count;
+	}
+
+	spv::Id result_id;
+	if (chunk_values.size() == 1)
+	{
+		result_id = chunk_values[0];
+	}
+	else
+	{
+		Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, target_type);
+		for (auto id : chunk_values)
+			construct_op->add_id(id);
+		impl.add(construct_op);
+		result_id = construct_op->id;
+	}
+
+	// Composite meta defaults to forced_composite; the scalar alias path clears
+	// it so the extractvalue emitter forwards lane 0 of the rewritten value
+	// instead of emitting an OpCompositeExtract on a non-composite.
+	impl.llvm_composite_meta[instruction].forced_composite = false;
+
+	// Single-component accesses rewrite to a plain scalar, exactly like the
+	// scalar alias path does via build_vector(1); the extractvalue emitter
+	// forwards the ID for lane 0 without emitting an OpCompositeExtract.
+	impl.rewrite_value(instruction, result_id);
+	return true;
+}
+
+// Dynamic element-offset store: DXC lowers "buffer[i] = s" into component-wise
+// rawBufferStores at offset i * stride.  Each component lands in exactly one
+// struct member of the dynamically indexed element, so the store can go
+// through the struct view just like the constant-offset case.
+static bool try_emit_structured_element_store(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                              const Converter::Impl::ResourceMeta &meta, bool is_vector,
+                                              unsigned vecsize, uint32_t scalar_bytes)
+{
+	auto &builder = impl.builder();
+
+	if (scalar_bytes == 0 || meta.stride % scalar_bytes != 0)
+		return false;
+
+	spv::Id ptr_id = impl.get_id_for_value(instruction->getOperand(1));
+	spv::Id index_id = impl.get_id_for_value(instruction->getOperand(2));
+
+	auto *value_operand_type = instruction->getOperand(4)->getType();
+	auto *component_llvm_type = is_vector ? value_operand_type->getVectorElementType() : value_operand_type;
+	spv::Id value_type_id = impl.get_type_id(component_llvm_type);
+
+	// Resolve every component first; on any failure fall back to the alias path.
+	struct ElementComponent
+	{
+		Vector<uint32_t> member_indices;
+		const Converter::Impl::SBLayoutNode *leaf;
+	};
+	ElementComponent components[8];
+	if (vecsize > 8)
+		return false;
+	for (unsigned k = 0; k < vecsize; k++)
+	{
+		uint32_t byte_offset = k * scalar_bytes;
+		if (!structured_member_resolve_access(impl, meta, instruction, byte_offset, scalar_bytes,
+		                                      components[k].member_indices, &components[k].leaf))
+			return false;
+		if (components[k].leaf->kind != Converter::Impl::SBLayoutNode::Kind::Scalar ||
+		    components[k].leaf->size != scalar_bytes)
+			return false;
+	}
+
+	emit_buffer_synchronization_validation(impl, instruction, BDAOperation::Store, is_vector);
+
+	spv::Id elem_chain_base_id, elem_chain_array_index_id;
+	structured_chain_base(impl, meta, ptr_id, elem_chain_base_id, elem_chain_array_index_id);
+
+	for (unsigned k = 0; k < vecsize; k++)
+	{
+		Operation *chain_op = impl.allocate(
+		    spv::OpAccessChain,
+		    builder.makePointer(spv::StorageClassStorageBuffer, components[k].leaf->type_id));
+		chain_op->add_id(elem_chain_base_id);
+		if (elem_chain_array_index_id)
+			chain_op->add_id(elem_chain_array_index_id);
+		chain_op->add_id(builder.makeUintConstant(0));
+		chain_op->add_id(index_id);
+		for (auto idx : components[k].member_indices)
+			chain_op->add_id(builder.makeUintConstant(idx));
+		impl.add(chain_op);
+
+		if (meta.non_uniform)
+			builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
+
+		spv::Id value_id;
+		if (is_vector)
+		{
+			Operation *extract_op = impl.allocate(spv::OpCompositeExtract, value_type_id);
+			extract_op->add_id(impl.get_id_for_value(instruction->getOperand(4)));
+			extract_op->add_literal(k);
+			impl.add(extract_op);
+			value_id = extract_op->id;
+		}
+		else
+		{
+			impl.register_externally_visible_write(instruction->getOperand(4 + k));
+			value_id = impl.get_id_for_value(instruction->getOperand(4 + k));
+		}
+
+		if (value_type_id != components[k].leaf->type_id)
+		{
+			Operation *cast_op = impl.allocate(spv::OpBitcast, components[k].leaf->type_id);
+			cast_op->add_id(value_id);
+			impl.add(cast_op);
+			value_id = cast_op->id;
+		}
+
+		auto *store_op = impl.allocate(spv::OpStore);
+		store_op->add_id(chain_op->id);
+		store_op->add_id(value_id);
+		add_vkmm_access_qualifiers(impl, store_op, meta.vkmm);
+		impl.add(store_op, meta.rov);
+	}
+
+	return true;
+}
+
+static bool try_emit_structured_member_store(Converter::Impl &impl, const llvm::CallInst *instruction,
+                                             const Converter::Impl::ResourceMeta &meta, bool is_vector)
+{
+	if (!meta.structured_layout_valid)
+		return false;
+
+	auto &builder = impl.builder();
+
+	auto *data_type = instruction->getOperand(4)->getType();
+	auto *element_type = data_type;
+	if (is_vector)
+		element_type = data_type->getVectorElementType();
+
+	unsigned vecsize;
+	if (is_vector)
+		vecsize = data_type->getVectorNumElements();
+	else
+	{
+		uint32_t mask;
+		if (!get_constant_operand(instruction, 8, &mask))
+			return false;
+		vecsize = access_mask_to_vecsize(mask);
+	}
+
+	spv::Op value_cast_op = spv::OpNop;
+	spv::Id physical_type_id = 0;
+	get_physical_load_store_cast_info(impl, element_type, physical_type_id, value_cast_op);
+	if (value_cast_op != spv::OpNop)
+		return false;
+
+	uint32_t byte_offset;
+	if (!get_constant_operand(instruction, 3, &byte_offset))
+		return false;
+
+	uint32_t scalar_bytes = unsigned(builder.getScalarTypeWidth(physical_type_id)) / 8;
+	uint32_t access_bytes = scalar_bytes * vecsize;
+
+	uint32_t dynamic_offset_probe;
+	if (!get_constant_operand(instruction, 3, &dynamic_offset_probe))
+	{
+		// Dynamic element offset: component-wise store into the member of the
+		// dynamically indexed element; anything unresolvable falls back to the
+		// scalar alias views.
+		return try_emit_structured_element_store(impl, instruction, meta, is_vector, vecsize, scalar_bytes);
+	}
+
+	// Decompose the access into whole layout leaves; each leaf is stored with
+	// the slice of the source value which maps onto it.
+	Vector<Vector<uint32_t>> chunk_indices;
+	Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
+	{
+		auto itr = impl.structured_layouts.find(meta.structured_view_var_id);
+		if (meta.structured_view_var_id == 0 || itr == impl.structured_layouts.end())
+			return false;
+		auto &layout = itr->second;
+		if (byte_offset + access_bytes > layout.stride)
+			return false;
+		if (!structured_resolve_span(layout.root, byte_offset, access_bytes, chunk_indices, chunk_leaves))
+			return false;
+	}
+
+	for (auto *leaf : chunk_leaves)
+	{
+		uint32_t leaf_scalar_bytes = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ?
+		                             leaf->size / leaf->vector_count : leaf->size;
+		if (leaf_scalar_bytes != scalar_bytes)
+			return false;
+	}
+
+	spv::Id index_id = impl.get_id_for_value(instruction->getOperand(2));
+
+	emit_buffer_synchronization_validation(impl, instruction, BDAOperation::Store, is_vector);
+
+	spv::Id chain_base_id, chain_array_index_id;
+	structured_chain_base(impl, meta, impl.get_id_for_value(instruction->getOperand(1)),
+	                      chain_base_id, chain_array_index_id);
+
+	// Source ids, one per scalar lane of the access.
+	spv::Id lane_ids[8];
+	if (vecsize > 8)
+		return false;
+	if (is_vector)
+	{
+		spv::Id source = impl.get_id_for_value(instruction->getOperand(4));
+		impl.register_externally_visible_write(instruction->getOperand(4));
+		for (unsigned k = 0; k < vecsize; k++)
+		{
+			if (vecsize == 1)
+			{
+				lane_ids[k] = source;
+			}
+			else
+			{
+				Operation *extract_op = impl.allocate(spv::OpCompositeExtract, physical_type_id);
+				extract_op->add_id(source);
+				extract_op->add_literal(k);
+				impl.add(extract_op);
+				lane_ids[k] = extract_op->id;
+			}
+		}
+	}
+	else
+	{
+		for (unsigned k = 0; k < vecsize; k++)
+		{
+			impl.register_externally_visible_write(instruction->getOperand(4 + k));
+			lane_ids[k] = impl.get_id_for_value(instruction->getOperand(4 + k));
+		}
+	}
+
+	unsigned lane_cursor = 0;
+	for (unsigned c = 0; c < chunk_leaves.size(); c++)
+	{
+		auto *leaf = chunk_leaves[c];
+		unsigned count = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ? leaf->vector_count : 1u;
+		spv::Id chunk_target = count > 1 ? builder.makeVectorType(physical_type_id, count) : physical_type_id;
+
+		spv::Id value_id;
+		if (count == 1)
+		{
+			value_id = lane_ids[lane_cursor];
+		}
+		else
+		{
+			Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, chunk_target);
+			for (unsigned k = 0; k < count; k++)
+				construct_op->add_id(lane_ids[lane_cursor + k]);
+			impl.add(construct_op);
+			value_id = construct_op->id;
+		}
+		lane_cursor += count;
+
+		if (chunk_target != leaf->type_id)
+		{
+			Operation *cast_op = impl.allocate(spv::OpBitcast, leaf->type_id);
+			cast_op->add_id(value_id);
+			impl.add(cast_op);
+			value_id = cast_op->id;
+		}
+
+		Operation *chain_op = impl.allocate(
+				spv::OpAccessChain, builder.makePointer(spv::StorageClassStorageBuffer, leaf->type_id));
+		chain_op->add_id(chain_base_id);
+		if (chain_array_index_id)
+			chain_op->add_id(chain_array_index_id);
+		chain_op->add_id(builder.makeUintConstant(0));
+		chain_op->add_id(index_id);
+		for (auto idx : chunk_indices[c])
+			chain_op->add_id(builder.makeUintConstant(idx));
+		impl.add(chain_op);
+
+		if (meta.non_uniform)
+			builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
+
+		auto *store_op = impl.allocate(spv::OpStore);
+		store_op->add_id(chain_op->id);
+		store_op->add_id(value_id);
+		add_vkmm_access_qualifiers(impl, store_op, meta.vkmm);
+		impl.add(store_op, meta.rov);
+	}
+
+	return true;
+}
+
 bool emit_raw_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, bool is_vector)
 {
 	DXIL::Op op = is_vector ? DXIL::Op::RawBufferVectorLoad : DXIL::Op::RawBufferLoad;
@@ -1469,14 +2066,21 @@ bool emit_raw_buffer_load_instruction(Converter::Impl &impl, const llvm::CallIns
 	{
 		auto *ret_component = get_composite_element_type(instruction->getType());
 
+		bool buffer_kind =
+		    meta.kind == DXIL::ResourceKind::StructuredBuffer || meta.kind == DXIL::ResourceKind::RawBuffer;
 		if (ret_component->getTypeID() != llvm::Type::TypeID::FloatTyID &&
 		    !(ret_component->getTypeID() == llvm::Type::TypeID::IntegerTyID &&
 		      ret_component->getIntegerBitWidth() == 32) &&
-		    meta.storage != spv::StorageClassStorageBuffer)
+		    meta.storage != spv::StorageClassStorageBuffer && !buffer_kind)
 		{
 			LOGE("16 or 64-bit RawBufferLoad on descriptors is only supported for SSBOs.\n");
 			return false;
 		}
+
+		// Constant-offset loads on a reconstructed StructuredBuffer hit the
+		// struct member directly, matching DXC -spirv output.
+		if (try_emit_structured_member_load(impl, instruction, meta, is_vector))
+			return true;
 
 		// Ignore the mask. We'll read too much, but robustness should take care of any OOB.
 		return emit_buffer_load_instruction(impl, instruction, is_vector);
@@ -1845,13 +2449,20 @@ bool emit_raw_buffer_store_instruction(Converter::Impl &impl, const llvm::CallIn
 		if (is_vector)
 			store_type = store_type->getVectorElementType();
 
+		bool store_buffer_kind =
+		    meta.kind == DXIL::ResourceKind::StructuredBuffer || meta.kind == DXIL::ResourceKind::RawBuffer;
 		if (store_type->getTypeID() != llvm::Type::TypeID::FloatTyID &&
 		    !(store_type->getTypeID() == llvm::Type::TypeID::IntegerTyID && store_type->getIntegerBitWidth() == 32) &&
-		    meta.storage != spv::StorageClassStorageBuffer)
+		    meta.storage != spv::StorageClassStorageBuffer && !store_buffer_kind)
 		{
 			LOGE("16 or 64-bit RawBufferStore on descriptors is only supported for SSBOs.\n");
 			return false;
 		}
+
+		// Constant-offset stores on a reconstructed StructuredBuffer hit the
+		// struct member directly, matching DXC -spirv output.
+		if (try_emit_structured_member_store(impl, instruction, meta, is_vector))
+			return true;
 
 		return emit_buffer_store_instruction(impl, instruction, is_vector);
 	}

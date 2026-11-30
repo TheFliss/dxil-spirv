@@ -289,6 +289,7 @@ enum class Option : uint32_t
 	ShaderAbort = 55,
 	ConservativeSSBOVectorization = 56,
 	// 57 is removed.
+	HLSLFriendly = 58,
 	Count
 };
 
@@ -697,6 +698,22 @@ struct OptionSubgroupProperties : OptionBase
 
 	unsigned minimum_size = 4;
 	unsigned maximum_size = 128;
+};
+
+// Emit SPIR-V that decompiles back to HLSL more faithfully with spirv-cross:
+// - cbuffer blocks mirror the original HLSL struct layout (member offsets from the
+//   LLVM type in the DXIL bitcode) instead of a flat aliased array,
+// - OpName/OpMemberName debug info is emitted for cbuffer members,
+// - struct alias variables (multiple UBOs on one binding) are avoided when the
+//   layout allows a single typed block.
+struct OptionHLSLFriendly : OptionBase
+{
+	OptionHLSLFriendly()
+		: OptionBase(Option::HLSLFriendly)
+	{
+	}
+
+	bool enabled = false;
 };
 
 struct OptionDescriptorHeapRobustness : OptionBase

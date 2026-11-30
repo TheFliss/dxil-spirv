@@ -189,6 +189,9 @@ struct AccessTracking
 	bool has_counter = false;
 	bool dynamically_indexed_cbv = false;
 	bool has_buffer_sparse_feedback = false;
+	// Largest byte size observed among dynamic structured-buffer accesses
+	// (e.g. "buffer[i] = s" stores the whole element at a dynamic offset).
+	uint32_t structured_dynamic_access_size = 0;
 
 	enum { MaxVecSize = 32 };
 
@@ -219,6 +222,26 @@ struct AccessTracking
 		       !uses_raw_width(RawWidth::B16) &&
 		       !uses_raw_width(RawWidth::B64);
 	}
+
+	// Structured buffer field reconstruction: byte offsets and access sizes
+	// of loads/stores with a compile-time constant elementOffset, used to
+	// decide whether a faithful struct-typed SSBO view can replace the scalar
+	// alias views.
+	void record_structured_access(uint32_t byte_offset, uint32_t size)
+	{
+		for (auto &access : structured_accesses)
+			if (access.offset == byte_offset && access.size == size)
+				return;
+		structured_accesses.push_back({ byte_offset, size });
+	}
+
+	bool has_structured_dynamic_offset = false;
+	struct StructuredAccess
+	{
+		uint32_t offset;
+		uint32_t size;
+	};
+	Vector<StructuredAccess> structured_accesses;
 
 private:
 	// Store a bitmask that would allow us to emit vectorized aliases for all vector sizes up to 32.
@@ -362,6 +385,11 @@ struct Converter::Impl
 		unsigned access_mask_is_undef = 0;
 		// If true, the composite was loaded as a vector, i.e. typed buffer or texture read.
 		bool forced_composite = true;
+		// For structural cbuffer loads with a single accessed lane: the lane whose
+		// member load was forwarded as a plain scalar (extractvalue at this lane
+		// rewrites to the member load instead of indexing the ABI row composite).
+		unsigned forwarded_lane = 0;
+		bool has_forwarded_lane = false;
 	};
 	UnorderedMap<const llvm::Value *, CompositeMeta> llvm_composite_meta;
 	Vector<const llvm::Type *> llvm_dxil_op_fake_struct_types;
@@ -548,6 +576,103 @@ struct Converter::Impl
 		spv::Id resource_size_id;
 	};
 
+	// HLSL-friendly cbuffer emission: one structured block per cbuffer,
+	// mirroring the original HLSL struct layout (see dxil_converter.cpp).
+	// The block is built as one member per 16-byte register window so that
+	// legacy CBufferLoadLegacy(regIndex) maps 1:1 onto AccessChain { 0, regIndex }.
+	struct HLSLWindowInfo
+	{
+		spv::Id type_id = 0;
+		bool is_integer = false;
+		unsigned vecsize = 0;
+		unsigned bits = 0;
+	};
+	struct HLSLFriendlyUBO
+	{
+		spv::Id block_type = 0;
+		Vector<String> member_names;
+		Vector<HLSLWindowInfo> windows;
+		unsigned size = 0;
+	};
+	Vector<std::pair<const llvm::Type *, const llvm::MDNode *>> reflection_type_annotations;
+	bool build_hlsl_friendly_ubo_type(const llvm::Type *cbv_type, unsigned cbv_size,
+	                                  const String &name, HLSLFriendlyUBO &out);
+	spv::Id create_hlsl_friendly_ubo_variable(const llvm::MDNode *cbv, const llvm::Type *cbv_type,
+	                                           uint32_t range_size, unsigned cbv_size, const String &name, uint32_t cbv_index);
+	void ensure_reflection_type_annotations();
+
+	// Faithful StructuredBuffer element reconstruction from DXC's LLVM type
+	// table.  The tree mirrors the HLSL declaration so rawBufferLoad with a
+	// constant byte offset can access-chain into the exact member, matching
+	// what DXC itself emits for -spirv output.
+	struct SBLayoutNode
+	{
+		enum class Kind { Scalar, Vector, Array, Struct, Matrix };
+
+		uint32_t offset = 0;
+		uint32_t size = 0;
+		uint32_t align = 1;
+		uint32_t array_stride = 0;
+		uint32_t array_count = 0;
+		uint32_t vector_count = 0;
+		// HLSL scalar class (DXC HLSL_CLASS) of the leaf scalar, recovered from
+		// the reflection type annotations.  0 = unknown; only used to restore
+		// signed/unsigned integer distinction, which LLVM bitcode loses.
+		unsigned scalar_class = 0;
+		// Matrix majorness from the reflection matrix annotation:
+		// 1 = row_major, 2 = column_major, 0 = unknown (defaults ColMajor).
+		unsigned matrix_major = 0;
+		const llvm::Type *type = nullptr;
+		String name;
+		spv::Id type_id = 0;
+		Kind kind = Kind::Scalar;
+		Vector<SBLayoutNode> children;
+	};
+
+	struct StructuredBufferLayout
+	{
+		bool valid = false;
+		uint32_t stride = 0;
+		SBLayoutNode root;
+	};
+
+	bool build_structured_buffer_layout(const llvm::Type *elem_type, uint32_t declared_stride,
+	                                    StructuredBufferLayout &out);
+	// Shared SPIR-V type caches for the layout tree builders.  Two views over
+	// the same element struct (e.g. a read and a write view) dedupe to the
+	// same OpTypeStruct via get_struct_type; decorations must then only be
+	// emitted once, which the shared cache guarantees.
+	UnorderedMap<const llvm::Type *, spv::Id> structured_view_type_cache;
+	UnorderedMap<const llvm::Type *, spv::Id> ubo_structural_type_cache;
+	spv::Id build_structured_buffer_element_type(SBLayoutNode &node);
+	spv::Id create_structured_buffer_view_variable(const StructuredBufferLayout &layout,
+	                                               uint32_t range_size, const String &name,
+	                                               bool read_only);
+
+	// Structural cbuffer support.  The block variable mirrors the HLSL
+	// declaration; constant register accesses resolve to member chains.
+	spv::Id try_create_structural_ubo_variable(const llvm::Type *cbv_type, uint32_t range_size,
+	                                           unsigned cbv_size, const String &name, uint32_t cbv_index);
+	bool ubo_resolve_member(const SBLayoutNode &root, uint32_t byte_start, uint32_t byte_size,
+	                        const llvm::Type *lane_type, Vector<uint32_t> &member_indices,
+	                        uint32_t &elem_index, uint32_t &comp_index,
+	                        const SBLayoutNode *&leaf) const;
+
+	// Locates a 16-byte-strided array member which fully contains the given
+	// 16-byte register window of a structural cbuffer.  Dynamic register
+	// loads are lowered as member-indexed chains into this array
+	// (chain indices, base register and element node are returned).
+	bool ubo_find_dynamic_window_array(const SBLayoutNode &root, uint32_t window,
+	                                   Vector<uint32_t> &chain, uint32_t &base_reg,
+	                                   const SBLayoutNode *&elem) const;
+
+	// Reinterprets a value loaded from a structural block member into the
+	// legacy CBuffer ABI lane type: bitcast for same-width signed/unsigned
+	// differences, FConvert for float width changes, S/UConvert for widening
+	// 16-bit integers (signedness comes from the reflection annotations).
+	spv::Id convert_member_lane_to_abi(spv::Id value, const SBLayoutNode &leaf,
+	                                   spv::Id member_scalar, spv::Id lane_scalar);
+
 	struct ResourceMeta
 	{
 		DXIL::ResourceKind kind;
@@ -570,8 +695,40 @@ struct Converter::Impl
 		PhysicalPointerMeta physical_pointer_meta;
 		spv::Id index_offset_id;
 		ResourceMetaInstrumentation instrumentation;
+
+		// HLSL-friendly structured cbuffer: one entry per 16-byte register
+		// window; CBufferLoadLegacy(regIndex) becomes AccessChain { 0, regIndex }.
+		Vector<HLSLWindowInfo> hlsl_windows;
+
+		// Faithful HLSL cbuffer: the uniform block mirrors the declared struct
+		// tree (cbuffer packing rules), and CBufferLoadLegacy with constant
+		// registers resolves to member chains, matching DXC's -spirv output.
+		bool ubo_structural = false;
+		SBLayoutNode ubo_root;
+
+		// Faithful StructuredBuffer reconstruction: when DXC's resource metadata
+		// carries the element struct type and our HLSL layout agrees with the
+		// declared element stride, rawBufferLoad/Store with constant elementOffset
+		// access-chain into the actual struct members (structured_view_var_id)
+		// instead of scalar alias views.  The layout tree itself lives in
+		// Impl::structured_layouts keyed by the view variable.
+		bool structured_layout_valid = false;
+		spv::Id structured_view_var_id = 0;
+
+		// Non-bindless arrayed resource: the handle stage resolved
+		// OpAccessChain(base var, array index) into a per-element pointer.
+		// Structured member accesses re-base onto the array variable so a
+		// single flat access chain (var, array index, 0, element, members...)
+		// is emitted, matching DXC -spirv output (no wrapper-member ._m0 in
+		// the decompiled HLSL).
+		spv::Id array_base_var_id = 0;
+		spv::Id array_index_id = 0;
 	};
 	UnorderedMap<spv::Id, ResourceMeta> handle_to_resource_meta;
+	UnorderedMap<spv::Id, StructuredBufferLayout> structured_layouts;
+	// Arrayed (non-bindless) resource handles: per-element pointer id -> the
+	// array variable it was indexed from and the array index operand.
+	UnorderedMap<spv::Id, std::pair<spv::Id, spv::Id>> array_handle_rebase;
 	UnorderedMap<spv::Id, spv::Id> id_to_type;
 	UnorderedMap<const llvm::Value *, unsigned> handle_to_root_member_offset;
 	UnorderedMap<const llvm::Value *, spv::StorageClass> handle_to_storage_class;
@@ -757,6 +914,12 @@ struct Converter::Impl
 		Vector<unsigned> output_swizzles;
 		String shader_source_file;
 		String entry_point;
+		// Emit cbuffer blocks with the original HLSL struct layout + member names,
+		// avoid alias variables, for clean spirv-cross HLSL round trips.
+		bool hlsl_friendly = false;
+		// Emit StructuredBuffer resources as faithful struct-typed SSBO views
+		// (matches DXC -spirv output; runtime needs scalar block layout).
+		bool structured_buffer_views = false;
 
 		unsigned inline_ubo_descriptor_set = 0;
 		unsigned inline_ubo_descriptor_binding = 0;
@@ -955,6 +1118,7 @@ struct Converter::Impl
 	spv::Id create_raw_ssbo_variable(const RawDeclaration &raw_decl, uint32_t range_size, const String &name);
 	spv::Id create_ubo_variable(const RawDeclaration &raw_decl, uint32_t range_size, const String &name, unsigned cbv_size);
 
+
 	struct BindlessResource
 	{
 		BindlessInfo info;
@@ -1086,6 +1250,10 @@ struct Converter::Impl
 
 	// For descriptor QA, we need to rewrite how resource handles are emitted.
 	UnorderedMap<const llvm::CallInst *, const llvm::BasicBlock *> resource_handle_to_block;
+
+	// ABI composite types for multi-lane structural cbuffer loads, keyed by
+	// (lane scalar type, lane count).
+	UnorderedMap<uint64_t, spv::Id> ubo_lane_struct_cache;
 	UnorderedSet<const llvm::CallInst *> resource_handles_needing_sink;
 	UnorderedSet<const llvm::CallInst *> resource_handle_is_conservative;
 	UnorderedMap<const llvm::BasicBlock *, Vector<const llvm::Instruction *>> bb_to_sinks;

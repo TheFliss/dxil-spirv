@@ -986,6 +986,13 @@ static std::unique_ptr<T> duplicate(const T &value)
 	return std::unique_ptr<T>(new T(value));
 }
 
+void dxil_spv_converter_enable_hlsl_friendly(dxil_spv_converter converter)
+{
+	OptionHLSLFriendly option = {};
+	option.enabled = true;
+	converter->options.emplace_back(duplicate(option));
+}
+
 dxil_spv_result dxil_spv_converter_add_option(dxil_spv_converter converter, const dxil_spv_option_base *option)
 {
 	if (!dxil_spv_converter_supports_option(option->type))

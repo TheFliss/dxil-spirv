@@ -1110,6 +1110,7 @@ DXIL_SPV_PUBLIC_API dxil_spv_result dxil_spv_converter_get_compiled_entry_point(
 DXIL_SPV_PUBLIC_API dxil_spv_bool dxil_spv_converter_supports_option(dxil_spv_option option);
 /* Adds a generic option to the implementation which allows it to generate more advanced code or change codegen if desired.
  * Baseline assumed feature set is Vulkan 1.1 / SPIR-V 1.3. */
+DXIL_SPV_PUBLIC_API void dxil_spv_converter_enable_hlsl_friendly(dxil_spv_converter converter);
 DXIL_SPV_PUBLIC_API dxil_spv_result dxil_spv_converter_add_option(dxil_spv_converter converter,
                                                                   const dxil_spv_option_base *option);
 

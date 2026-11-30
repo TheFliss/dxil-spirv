@@ -276,6 +276,7 @@ public:
     void replaceNameTarget(Id oldId, Id newId);
     void addMemberName(Id, int member, const char* name);
     void addDecoration(Id, Decoration, int num = -1);
+    void addDecorationString(Id, Decoration, const char* value);
     void removeDecorations(const dxil_spv::UnorderedSet<spv::Id> &ids);
     void removeLocalVariables(const dxil_spv::UnorderedSet<spv::Id> &ids);
     bool hasDecoration(Id, Decoration) const;
