@@ -2382,12 +2382,55 @@ static unsigned get_resource_image_component_count(const llvm::MDNode *resource)
 	if (!ty || ty->getTypeID() != llvm::Type::TypeID::PointerTyID)
 		return 1;
 	ty = ty->getPointerElementType();
+	// Arrayed resources wrap the element in an LLVM array ([8 x class.RWTexture2D<...>]).
+	while (ty && ty->getTypeID() == llvm::Type::TypeID::ArrayTyID)
+		ty = ty->getArrayElementType();
 	if (!ty || ty->getTypeID() != llvm::Type::TypeID::StructTyID || ty->getStructNumElements() == 0)
 		return 1;
 	const llvm::Type *member = ty->getStructElementType(0);
 	if (member->getTypeID() == llvm::Type::TypeID::VectorTyID)
 		return member->getVectorNumElements();
 	return 1;
+}
+
+// Builds a concrete storage image format from the DXIL component type and the
+// declared texel component count.  Used when dxil-spirv would otherwise emit
+// Unknown (read-only typed UAVs never see a store, but DXC knows the static
+// type from the HLSL declaration and emits a concrete format).
+static bool make_storage_image_format(DXIL::ComponentType component_type, unsigned count,
+                                      spv::ImageFormat &out)
+{
+	if (count != 1 && count != 2 && count != 4)
+		return false;
+	switch (component_type)
+	{
+	case DXIL::ComponentType::F32:
+		out = count == 1 ? spv::ImageFormatR32f :
+		      count == 2 ? spv::ImageFormatRg32f : spv::ImageFormatRgba32f;
+		return true;
+	case DXIL::ComponentType::I32:
+		out = count == 1 ? spv::ImageFormatR32i :
+		      count == 2 ? spv::ImageFormatRg32i : spv::ImageFormatRgba32i;
+		return true;
+	case DXIL::ComponentType::U32:
+		out = count == 1 ? spv::ImageFormatR32ui :
+		      count == 2 ? spv::ImageFormatRg32ui : spv::ImageFormatRgba32ui;
+		return true;
+	case DXIL::ComponentType::F16:
+		out = count == 1 ? spv::ImageFormatR16f :
+		      count == 2 ? spv::ImageFormatRg16f : spv::ImageFormatRgba16f;
+		return true;
+	case DXIL::ComponentType::I16:
+		out = count == 1 ? spv::ImageFormatR16i :
+		      count == 2 ? spv::ImageFormatRg16i : spv::ImageFormatRgba16i;
+		return true;
+	case DXIL::ComponentType::U16:
+		out = count == 1 ? spv::ImageFormatR16ui :
+		      count == 2 ? spv::ImageFormatRg16ui : spv::ImageFormatRgba16ui;
+		return true;
+	default:
+		return false;
+	}
 }
 
 static spv::ImageFormat widen_image_format(spv::ImageFormat format, unsigned count)
@@ -2461,10 +2504,6 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 	if (!elem)
 		return false;
 
-	// Non-struct elements have no annotation names; the resource name names
-	// the single-leaf tree (used for the UserTypeGOOGLE marker).
-	out_layout.root.name = name;
-
 		if (!impl.build_structured_buffer_layout(elem, stride, out_layout))
 	{
 		// DXC -enable-16bit-types stores 16-bit members at their native width;
@@ -2510,6 +2549,12 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 		}
 	}
 
+	// Scalar/vector elements have no meaningful LLVM name; name the leaf tree
+	// after the resource so the UserTypeGOOGLE marker (and therefore the
+	// decompiled variable name) matches the original HLSL declaration.
+	if (out_layout.root.kind != Converter::Impl::SBLayoutNode::Kind::Struct && !name.empty())
+		out_layout.root.name = name;
+
 	// Metadata names are optional; without them spirv-cross cannot render
 	// field names and the reconstruction loses most of its value.  Only
 	// struct elements carry fields.
@@ -2530,7 +2575,11 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 			return false;
 		Vector<Vector<uint32_t>> chunk_indices;
 		Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
-		if (!structured_resolve_span(out_layout.root, access.offset, access.size, chunk_indices, chunk_leaves))
+		Vector<uint32_t> chunk_lane_starts, chunk_lane_counts;
+		// Loads may stop inside the last leaf (the enclosing leaf is loaded
+		// and the covered lanes extracted); stores must tile whole leaves.
+		if (!structured_resolve_span(out_layout.root, access.offset, access.size, chunk_indices,
+		                             chunk_leaves, chunk_lane_starts, chunk_lane_counts, !access.is_store))
 			full_coverage = false;
 	}
 
@@ -4090,7 +4139,20 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 		// Match DXC's storage image formats: the texel component count comes
 		// from the declared HLSL texture type, not just the component type tag.
 		unsigned texel_components = get_resource_image_component_count(uav);
-		if (texel_components != 1)
+		if (format == spv::ImageFormatUnknown)
+		{
+			// Read-only typed UAVs never see a store and would otherwise stay
+			// Unknown; recover the concrete format from the declared type so
+			// the decompiled HLSL keeps the original texel width.
+			spv::ImageFormat concrete;
+			if (make_storage_image_format(actual_component_type, texel_components, concrete))
+			{
+				format = concrete;
+				if (texel_components != 1)
+					builder.addCapability(spv::CapabilityStorageImageExtendedFormats);
+			}
+		}
+		else if (texel_components != 1)
 		{
 			spv::ImageFormat widened = widen_image_format(format, texel_components);
 			if (widened != format)

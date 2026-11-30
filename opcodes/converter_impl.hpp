@@ -227,12 +227,17 @@ struct AccessTracking
 	// of loads/stores with a compile-time constant elementOffset, used to
 	// decide whether a faithful struct-typed SSBO view can replace the scalar
 	// alias views.
-	void record_structured_access(uint32_t byte_offset, uint32_t size)
+	void record_structured_access(uint32_t byte_offset, uint32_t size, bool is_store)
 	{
 		for (auto &access : structured_accesses)
+		{
 			if (access.offset == byte_offset && access.size == size)
+			{
+				access.is_store = access.is_store || is_store;
 				return;
-		structured_accesses.push_back({ byte_offset, size });
+			}
+		}
+		structured_accesses.push_back({ byte_offset, size, is_store });
 	}
 
 	bool has_structured_dynamic_offset = false;
@@ -240,6 +245,10 @@ struct AccessTracking
 	{
 		uint32_t offset;
 		uint32_t size;
+		// Stores must tile whole layout leaves (a partial tail would clobber
+		// neighbouring members); loads may read into the enclosing leaf and
+		// extract, so they can be covered by the struct view alone.
+		bool is_store = false;
 	};
 	Vector<StructuredAccess> structured_accesses;
 

@@ -1565,12 +1565,24 @@ static bool structured_resolve_leaf_at_abs(const Converter::Impl::SBLayoutNode &
 // which exactly tile [offset, offset + size).  This lets a rawBuffer access
 // span several adjacent members (e.g. a vec4 load covering two float2 rows of
 // a matrix member) while still keeping every access a true member access.
+// With allow_partial_tail the final chunk may cover only part of its leaf;
+// chunk_lane_starts/chunk_lane_counts then describe the covered lanes.  Loads
+// extract from the enclosing leaf, stores must not use this since a partial
+// store would clobber the neighbouring members.
 bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t offset, uint32_t size,
                                     Vector<Vector<uint32_t>> &chunk_indices,
-                                    Vector<const Converter::Impl::SBLayoutNode *> &chunk_leaves)
+                                    Vector<const Converter::Impl::SBLayoutNode *> &chunk_leaves,
+                                    Vector<uint32_t> &chunk_lane_starts, Vector<uint32_t> &chunk_lane_counts,
+                                    bool allow_partial_tail)
 {
 	chunk_indices.clear();
 	chunk_leaves.clear();
+	chunk_lane_starts.clear();
+	chunk_lane_counts.clear();
+
+	auto leaf_lane_count = [](const Converter::Impl::SBLayoutNode &leaf) -> uint32_t {
+		return leaf.kind == Converter::Impl::SBLayoutNode::Kind::Vector ? leaf.vector_count : 1u;
+	};
 
 	uint32_t cursor = offset;
 	uint32_t end = offset + size;
@@ -1581,12 +1593,30 @@ bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t
 		const Converter::Impl::SBLayoutNode *leaf = nullptr;
 		if (!structured_resolve_leaf_at_abs(root, 0, cursor, indices, leaf_base, &leaf))
 			return false;
-		// The range must start on a leaf boundary and never stop mid-leaf.
-		if (leaf_base != cursor || cursor + leaf->size > end)
+		// The range must start on a leaf boundary.
+		if (leaf_base != cursor)
 			return false;
+
+		uint32_t lanes = leaf_lane_count(*leaf);
+		uint32_t covered = leaf->size;
+		uint32_t remaining = end - cursor;
+		if (cursor + leaf->size > end)
+		{
+			// Partial tail: the access granularity must split the leaf evenly.
+			if (!allow_partial_tail || leaf->size % lanes != 0 || remaining % lanes != 0)
+				return false;
+			uint32_t lane_bytes = leaf->size / lanes;
+			if (remaining % lane_bytes != 0)
+				return false;
+			lanes = remaining / lane_bytes;
+			covered = remaining;
+		}
+
 		chunk_indices.push_back(std::move(indices));
 		chunk_leaves.push_back(leaf);
-		cursor += leaf->size;
+		chunk_lane_starts.push_back(0);
+		chunk_lane_counts.push_back(lanes);
+		cursor += covered;
 	}
 	return !chunk_leaves.empty();
 }
@@ -1610,6 +1640,13 @@ static bool structured_member_resolve_access(Converter::Impl &impl, const Conver
 
 	*out_leaf = leaf;
 	return true;
+}
+
+static spv::Id leaf_scalar_type_of(const Converter::Impl::SBLayoutNode &leaf)
+{
+	if (leaf.kind == Converter::Impl::SBLayoutNode::Kind::Vector && !leaf.children.empty())
+		return leaf.children[0].type_id;
+	return leaf.type_id;
 }
 
 // Start a member access chain.  Member chains must root at the struct-typed
@@ -1688,6 +1725,7 @@ static bool try_emit_structured_member_load(Converter::Impl &impl, const llvm::C
 	// OpCompositeConstructs the result.
 	Vector<Vector<uint32_t>> chunk_indices;
 	Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
+	Vector<uint32_t> chunk_lane_starts, chunk_lane_counts;
 	{
 		auto itr = impl.structured_layouts.find(meta.structured_view_var_id);
 		if (meta.structured_view_var_id == 0 || itr == impl.structured_layouts.end())
@@ -1695,18 +1733,24 @@ static bool try_emit_structured_member_load(Converter::Impl &impl, const llvm::C
 		auto &layout = itr->second;
 		if (byte_offset + access_bytes > layout.stride)
 			return false;
-		if (!structured_resolve_span(layout.root, byte_offset, access_bytes, chunk_indices, chunk_leaves))
+		// Loads may stop inside the last leaf: the enclosing leaf is loaded
+		// and the covered lanes extracted, which lets a sub-vector load
+		// (e.g. two lanes of a vec4 member) stay on the struct view.
+		if (!structured_resolve_span(layout.root, byte_offset, access_bytes, chunk_indices,
+		                             chunk_leaves, chunk_lane_starts, chunk_lane_counts, true))
 			return false;
 	}
 
-	for (auto *leaf : chunk_leaves)
+	for (unsigned ci = 0; ci < chunk_leaves.size(); ci++)
 	{
+		auto *leaf = chunk_leaves[ci];
 		uint32_t leaf_scalar_bytes = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ?
 		                             leaf->size / leaf->vector_count : leaf->size;
 		// The member must be as wide as the requested access, and the scalar
 		// widths must agree so the load can be bitcast to the result type.
 		if (leaf_scalar_bytes != scalar_bytes)
 			return false;
+		(void)ci;
 	}
 
 	spv::Id target_type = vecsize > 1 ? builder.makeVectorType(physical_type_id, vecsize) : physical_type_id;
@@ -1725,11 +1769,11 @@ static bool try_emit_structured_member_load(Converter::Impl &impl, const llvm::C
 
 	Vector<spv::Id> chunk_values;
 	chunk_values.reserve(chunk_leaves.size());
-	unsigned scalar_cursor = 0;
 	for (unsigned c = 0; c < chunk_leaves.size(); c++)
 	{
 		auto *leaf = chunk_leaves[c];
-		unsigned count = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ? leaf->vector_count : 1u;
+		unsigned leaf_lanes = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector ? leaf->vector_count : 1u;
+		unsigned count = chunk_lane_counts[c];
 		spv::Id chunk_target = count > 1 ? builder.makeVectorType(physical_type_id, count) : physical_type_id;
 
 		Operation *chain_op = impl.allocate(
@@ -1752,15 +1796,83 @@ static bool try_emit_structured_member_load(Converter::Impl &impl, const llvm::C
 		impl.add(load_op, meta.rov);
 
 		spv::Id value = load_op->id;
-		if (chunk_target != leaf->type_id)
+		if (count < leaf_lanes)
 		{
+			// Partial tail: extract the covered lanes from the enclosing leaf.
+			if (count == 1)
+			{
+				Operation *extract_op = impl.allocate(spv::OpCompositeExtract, leaf_scalar_type_of(*leaf));
+				extract_op->add_id(load_op->id);
+				extract_op->add_literal(chunk_lane_starts[c]);
+				impl.add(extract_op);
+				value = extract_op->id;
+			}
+			else
+			{
+				Vector<spv::Id> lanes;
+				lanes.reserve(count);
+				for (unsigned l = 0; l < count; l++)
+				{
+					Operation *extract_op = impl.allocate(spv::OpCompositeExtract, leaf_scalar_type_of(*leaf));
+					extract_op->add_id(load_op->id);
+					extract_op->add_literal(chunk_lane_starts[c] + l);
+					impl.add(extract_op);
+					lanes.push_back(extract_op->id);
+				}
+				Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, chunk_target);
+				for (auto id : lanes)
+					construct_op->add_id(id);
+				impl.add(construct_op);
+				value = construct_op->id;
+			}
+		}
+
+		if (chunk_target != leaf->type_id && count == leaf_lanes)
+		{
+			// Full chunk: reinterpret the whole leaf to the result type.
 			Operation *cast_op = impl.allocate(spv::OpBitcast, chunk_target);
-			cast_op->add_id(load_op->id);
+			cast_op->add_id(value);
 			impl.add(cast_op);
 			value = cast_op->id;
 		}
+		else if (chunk_target != leaf->type_id)
+		{
+			// Partial-tail value holds leaf-typed scalars; bitcast each lane
+			// to the result physical type when the types differ.
+			spv::Id leaf_scalar = leaf_scalar_type_of(*leaf);
+			if (leaf_scalar != physical_type_id)
+			{
+				if (count == 1)
+				{
+					Operation *cast_op = impl.allocate(spv::OpBitcast, chunk_target);
+					cast_op->add_id(value);
+					impl.add(cast_op);
+					value = cast_op->id;
+				}
+				else
+				{
+					Vector<spv::Id> cast_lanes;
+					cast_lanes.reserve(count);
+					for (unsigned l = 0; l < count; l++)
+					{
+						Operation *extract_op = impl.allocate(spv::OpCompositeExtract, leaf_scalar);
+						extract_op->add_id(value);
+						extract_op->add_literal(l);
+						impl.add(extract_op);
+						Operation *cast_op = impl.allocate(spv::OpBitcast, physical_type_id);
+						cast_op->add_id(extract_op->id);
+						impl.add(cast_op);
+						cast_lanes.push_back(cast_op->id);
+					}
+					Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, chunk_target);
+					for (auto id : cast_lanes)
+						construct_op->add_id(id);
+					impl.add(construct_op);
+					value = construct_op->id;
+				}
+			}
+		}
 		chunk_values.push_back(value);
-		scalar_cursor += count;
 	}
 
 	spv::Id result_id;
@@ -1777,10 +1889,14 @@ static bool try_emit_structured_member_load(Converter::Impl &impl, const llvm::C
 		result_id = construct_op->id;
 	}
 
-	// Composite meta defaults to forced_composite; the scalar alias path clears
-	// it so the extractvalue emitter forwards lane 0 of the rewritten value
-	// instead of emitting an OpCompositeExtract on a non-composite.
-	impl.llvm_composite_meta[instruction].forced_composite = false;
+	// Composite meta defaults to forced_composite; a scalar result clears it so
+	// the extractvalue emitter forwards lane 0 of the rewritten value instead
+	// of emitting an OpCompositeExtract on a non-composite.  Vector results
+	// must keep forced_composite: forwarding assumes the rewritten value is
+	// the lane-0 scalar, and a forwarded vector breaks Phi consumers.
+	if (vecsize == 1 && chunk_values.size() == 1 &&
+	    chunk_leaves[0]->kind != Converter::Impl::SBLayoutNode::Kind::Vector)
+		impl.llvm_composite_meta[instruction].forced_composite = false;
 
 	// Single-component accesses rewrite to a plain scalar, exactly like the
 	// scalar alias path does via build_vector(1); the extractvalue emitter
@@ -1934,6 +2050,7 @@ static bool try_emit_structured_member_store(Converter::Impl &impl, const llvm::
 	// the slice of the source value which maps onto it.
 	Vector<Vector<uint32_t>> chunk_indices;
 	Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
+	Vector<uint32_t> chunk_lane_starts, chunk_lane_counts;
 	{
 		auto itr = impl.structured_layouts.find(meta.structured_view_var_id);
 		if (meta.structured_view_var_id == 0 || itr == impl.structured_layouts.end())
@@ -1941,7 +2058,10 @@ static bool try_emit_structured_member_store(Converter::Impl &impl, const llvm::
 		auto &layout = itr->second;
 		if (byte_offset + access_bytes > layout.stride)
 			return false;
-		if (!structured_resolve_span(layout.root, byte_offset, access_bytes, chunk_indices, chunk_leaves))
+		// Stores must tile whole leaves: a partial tail would clobber the
+		// neighbouring members.
+		if (!structured_resolve_span(layout.root, byte_offset, access_bytes, chunk_indices,
+		                             chunk_leaves, chunk_lane_starts, chunk_lane_counts, false))
 			return false;
 	}
 

@@ -46,7 +46,9 @@ bool structured_member_resolve(const Converter::Impl::SBLayoutNode &node, uint32
 // can replace the scalar alias views entirely.
 bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t offset, uint32_t size,
                              Vector<Vector<uint32_t>> &chunk_indices,
-                             Vector<const Converter::Impl::SBLayoutNode *> &chunk_leaves);
+                             Vector<const Converter::Impl::SBLayoutNode *> &chunk_leaves,
+                             Vector<uint32_t> &chunk_lane_starts, Vector<uint32_t> &chunk_lane_counts,
+                             bool allow_partial_tail);
 
 bool emit_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, bool is_vector);
 template <bool is_vector>
