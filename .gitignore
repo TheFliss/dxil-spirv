@@ -12,5 +12,8 @@
 /reference/shaders-dxil
 /reference/shaders-dxbc
 /build
+/builds
+/cmakebuilds
+/no-public
 /out/build
 /third_party/Granite
