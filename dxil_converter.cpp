@@ -2393,6 +2393,43 @@ static unsigned get_resource_image_component_count(const llvm::MDNode *resource)
 	return 1;
 }
 
+// DXC names multisampled texture wrappers with the sample count as the second
+// template argument, e.g. "%class.Texture2DMS<vector<float, 4>, 4>".  SPIR-V
+// cannot express the sample count in OpTypeImage, so it is carried out of band
+// through a UserTypeGOOGLE marker and rendered by the decompiler.
+static unsigned get_resource_ms_sample_count(const llvm::MDNode *resource)
+{
+	if (!resource || resource->getNumOperands() < 2)
+		return 0;
+	auto *cmd = llvm::dyn_cast<llvm::ConstantAsMetadata>(resource->getOperand(1));
+	if (!cmd)
+		return 0;
+	const llvm::Type *ty = cmd->getValue()->getType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::PointerTyID)
+		return 0;
+	ty = ty->getPointerElementType();
+	while (ty && ty->getTypeID() == llvm::Type::TypeID::ArrayTyID)
+		ty = ty->getArrayElementType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::StructTyID)
+		return 0;
+	auto *st = llvm::cast<llvm::StructType>(ty);
+	if (!st->hasName())
+		return 0;
+	const String &raw_name = st->getName();
+	if (raw_name.find("Texture2DMS") == String::npos)
+		return 0;
+	// The sample count is the trailing integer before the final '>'.
+	size_t end = raw_name.find_last_of('>');
+	if (end == String::npos || end == 0)
+		return 0;
+	size_t start = end;
+	while (start > 0 && isdigit(static_cast<unsigned char>(raw_name[start - 1])))
+		start--;
+	if (start == end)
+		return 0;
+	return unsigned(strtoul(raw_name.substr(start, end - start).c_str(), nullptr, 10));
+}
+
 // Builds a concrete storage image format from the DXIL component type and the
 // declared texel component count.  Used when dxil-spirv would otherwise emit
 // Unknown (read-only typed UAVs never see a store, but DXC knows the static
@@ -3798,7 +3835,16 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 			                                            access_meta, sb_full_coverage, sb_layout);
 
 			if (type_id)
+			{
 				ref.var_id = create_variable(storage, type_id, name.empty() ? nullptr : name.c_str());
+				unsigned ms_count = get_resource_ms_sample_count(srv);
+				if (ms_count > 0 && image_dimension_is_multisampled(resource_kind))
+				{
+					builder.addExtension("SPV_GOOGLE_user_type");
+					std::string marker = "texture2dms." + std::to_string(ms_count);
+					builder.addDecorationString(ref.var_id, spv::DecorationUserTypeGOOGLE, marker.c_str());
+				}
+			}
 			else if (sb_valid && sb_full_coverage)
 				ref.var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, true);
 			else if (aliased_access.requires_alias_decoration)
@@ -4616,7 +4662,11 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				builder.addDecoration(id, spv::DecorationBinding, vulkan_binding.buffer_binding.binding);
 				if (!access_meta.has_read)
 					builder.addDecoration(id, spv::DecorationNonReadable);
-				if (!access_meta.has_written)
+				// Skip the read-only UAV optimization in hlsl-friendly mode: the
+				// metadata declares an r/w UAV, and NonWritable would make
+				// spirv-cross render StructuredBuffer with a t register instead
+				// of the faithful RWStructuredBuffer / u register.
+				if (!access_meta.has_written && !options.hlsl_friendly)
 					builder.addDecoration(id, spv::DecorationNonWritable);
 				if (globally_coherent && execution_mode_meta.memory_model == spv::MemoryModelGLSL450)
 					builder.addDecoration(id, spv::DecorationCoherent);
