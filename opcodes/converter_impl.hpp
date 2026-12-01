@@ -406,6 +406,11 @@ struct Converter::Impl
 		// rewrites to the member load instead of indexing the ABI row composite).
 		unsigned forwarded_lane = 0;
 		bool has_forwarded_lane = false;
+		// For structural cbuffer loads with multiple accessed lanes: the member
+		// load of every accessed lane (extractvalue at an accessed lane rewrites
+		// to its member load, so the ABI row composite is never materialized).
+		spv::Id member_values[8] = {};
+		bool has_member_values = false;
 	};
 	UnorderedMap<const llvm::Value *, CompositeMeta> llvm_composite_meta;
 	Vector<const llvm::Type *> llvm_dxil_op_fake_struct_types;

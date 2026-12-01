@@ -3361,33 +3361,14 @@ static bool emit_cbuffer_load_structured_members(Converter::Impl &impl, const ll
 		return true;
 	}
 
-	uint64_t cache_key = (uint64_t(lane_scalar_type) << 32) | lane_count;
-	auto itr = impl.ubo_lane_struct_cache.find(cache_key);
-	spv::Id struct_type;
-	if (itr != impl.ubo_lane_struct_cache.end())
-	{
-		struct_type = itr->second;
-	}
-	else
-	{
-		Vector<spv::Id> members;
-		members.reserve(lane_count);
-		for (unsigned lane = 0; lane < lane_count; lane++)
-			members.push_back(lane_scalar_type);
-		struct_type = builder.makeStructType(members, "");
-		impl.ubo_lane_struct_cache[cache_key] = struct_type;
-	}
-
-	Operation *construct_op = impl.allocate(spv::OpCompositeConstruct, struct_type);
+	// Multiple accessed lanes: forward each lane's member load through the
+	// composite meta (extractvalue at an accessed lane rewrites to the member
+	// load, and lanes outside the mask rewrite to poison), so the ABI row
+	// composite with undef lanes is never materialized.
+	access_meta.has_member_values = true;
 	for (unsigned lane = 0; lane < lane_count; lane++)
-	{
-		if ((lane_mask >> lane) & 1u)
-			construct_op->add_id(lane_values[lane]);
-		else
-			construct_op->add_id(builder.createUndefinedConstant(lane_scalar_type));
-	}
-	impl.add(construct_op);
-	impl.rewrite_value(instruction, construct_op->id);
+		access_meta.member_values[lane] = lane_values[lane];
+	access_meta.access_mask_is_undef |= ~lane_mask & ((1u << lane_count) - 1);
 	return true;
 }
 

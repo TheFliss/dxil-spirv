@@ -2279,6 +2279,16 @@ bool emit_extract_value_instruction(Converter::Impl &impl, const llvm::ExtractVa
 	if (itr != impl.llvm_composite_meta.end())
 		effective_access_mask = itr->second.access_mask & ~itr->second.access_mask_is_undef;
 
+	// A structural cbuffer load with multiple accessed lanes never materializes
+	// an ABI row composite; extractvalue at an accessed lane forwards the lane's
+	// member load directly (lanes outside the mask were handled above as poison).
+	if (itr != impl.llvm_composite_meta.end() && itr->second.has_member_values &&
+	    instruction->getNumIndices() == 1)
+	{
+		impl.rewrite_value(instruction, itr->second.member_values[instruction->getIndices()[0]]);
+		return true;
+	}
+
 	// A structural cbuffer load with a single accessed lane was rewritten to a
 	// plain member load; extracts at exactly that lane forward the load itself.
 	bool forwarded_lane_match = itr != impl.llvm_composite_meta.end() &&
