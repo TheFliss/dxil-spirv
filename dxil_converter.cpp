@@ -6742,7 +6742,11 @@ spv::Id Converter::Impl::get_id_for_constant(const llvm::Constant *constant, uns
 spv::Id Converter::Impl::get_id_for_undef(const llvm::UndefValue *undef)
 {
 	auto &builder = spirv_module.get_builder();
-	return builder.createUndefinedConstant(get_type_id(undef->getType()));
+	// DXC emits undef for operands it does not use ("value does not matter").
+	// Stamp out a null constant instead of OpUndef so that the decompiler
+	// renders a literal zero at the use site rather than hoisting an
+	// uninitialized static global into the output.
+	return builder.makeNullConstant(get_type_id(undef->getType()));
 }
 
 spv::Id Converter::Impl::get_id_for_value(const llvm::Value *value, unsigned forced_width)
