@@ -2328,7 +2328,8 @@ bool Converter::Impl::build_structured_buffer_layout(const llvm::Type *elem_type
 
 spv::Id Converter::Impl::create_structured_buffer_view_variable(const StructuredBufferLayout &layout,
                                                                 uint32_t range_size, const String &name,
-                                                                bool read_only)
+                                                                bool read_only,
+                                                                StructuredBufferViewKind kind)
 {
 	auto &builder = spirv_module.get_builder();
 
@@ -2359,9 +2360,33 @@ spv::Id Converter::Impl::create_structured_buffer_view_variable(const Structured
 	                                 name.empty() ? nullptr : name.c_str());
 
 	// SPIRV-Cross renders StructuredBuffer<T> declarations from this marker
-	// when --hlsl-preserve-structured-buffers is enabled.
+	// when --hlsl-preserve-structured-buffers is enabled.  Append/consume
+	// buffers carry their own markers; the decompiler folds the counter
+	// atomics into Append()/Consume() calls for them.  Only single-leaf
+	// elements can be reconstructed exactly (Append writes whole elements),
+	// anything else falls back to the plain structured rendering.
+	auto leaf_of = [](const Converter::Impl::SBLayoutNode &node) -> bool {
+		switch (node.kind)
+		{
+		case Converter::Impl::SBLayoutNode::Kind::Scalar:
+		case Converter::Impl::SBLayoutNode::Kind::Vector:
+		case Converter::Impl::SBLayoutNode::Kind::Matrix:
+			return true;
+		case Converter::Impl::SBLayoutNode::Kind::Struct:
+			return node.children.size() == 1 && node.children.front().kind != Converter::Impl::SBLayoutNode::Kind::Struct &&
+			       node.children.front().kind != Converter::Impl::SBLayoutNode::Kind::Array;
+		default:
+			return false;
+		}
+	};
+	if (kind != StructuredBufferViewKind::Plain && !leaf_of(layout.root))
+		kind = StructuredBufferViewKind::Plain;
+
+	const char *marker_prefix = kind == StructuredBufferViewKind::Append ? "appendstructuredbuffer." :
+	                            kind == StructuredBufferViewKind::Consume ? "consumestructuredbuffer." :
+                                                                        "structuredbuffer.";
 	builder.addExtension("SPV_GOOGLE_user_type");
-	String user_type = "structuredbuffer." + layout.root.name;
+	String user_type = marker_prefix + layout.root.name;
 	builder.addDecorationString(var_id, spv::DecorationUserTypeGOOGLE, user_type.c_str());
 
 	return var_id;
@@ -2560,6 +2585,38 @@ static String make_image_decl_marker(const ResourceImageDeclInfo &info)
 		marker += std::to_string(info.ms_count).c_str();
 	}
 	return marker;
+}
+
+// DXC names append/consume structured buffers in the wrapper class name
+// ("class.AppendStructuredBuffer<Payload>"), while the resource metadata
+// kind is plain StructuredBuffer for all of them.  The HLSL construct is
+// carried to the decompiler through the UserTypeGOOGLE marker so it can
+// render AppendStructuredBuffer<T> / ConsumeStructuredBuffer<T> and fold
+// the counter atomics into Append()/Consume() calls.
+static StructuredBufferViewKind get_resource_structured_view_kind(const llvm::MDNode *resource)
+{
+	if (!resource || resource->getNumOperands() < 2)
+		return StructuredBufferViewKind::Plain;
+	auto *cmd = llvm::dyn_cast<llvm::ConstantAsMetadata>(resource->getOperand(1));
+	if (!cmd)
+		return StructuredBufferViewKind::Plain;
+	const llvm::Type *ty = cmd->getValue()->getType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::PointerTyID)
+		return StructuredBufferViewKind::Plain;
+	ty = ty->getPointerElementType();
+	while (ty && ty->getTypeID() == llvm::Type::TypeID::ArrayTyID)
+		ty = ty->getArrayElementType();
+	if (!ty || ty->getTypeID() != llvm::Type::TypeID::StructTyID)
+		return StructuredBufferViewKind::Plain;
+	auto *st = static_cast<const llvm::StructType *>(ty);
+	if (!st->hasName())
+		return StructuredBufferViewKind::Plain;
+	const String &name = st->getName();
+	if (name.find("class.AppendStructuredBuffer") != String::npos)
+		return StructuredBufferViewKind::Append;
+	if (name.find("class.ConsumeStructuredBuffer") != String::npos)
+		return StructuredBufferViewKind::Consume;
+	return StructuredBufferViewKind::Plain;
 }
 
 // Builds a concrete storage image format from the DXIL component type and the
@@ -4723,6 +4780,9 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 			Converter::Impl::StructuredBufferLayout sb_layout;
 			bool sb_full_coverage = false;
 			bool sb_valid = false;
+			// AppendStructuredBuffer / ConsumeStructuredBuffer reconstruct the
+			// declared HLSL wrapper through the view marker.
+			StructuredBufferViewKind sb_view_kind = get_resource_structured_view_kind(uav);
 
 			if (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::SSBO ||
 			    (vulkan_binding.buffer_binding.descriptor_type == VulkanDescriptorType::Identity &&
@@ -4741,7 +4801,7 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				sb_valid = emit_structured_buffer_view(*this, uav, resource_kind, storage, stride, name,
 				                                       false, access_meta, sb_full_coverage, sb_layout);
 				if (sb_valid && sb_full_coverage)
-					var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false);
+					var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false, sb_view_kind);
 				else if (aliased_access.requires_alias_decoration)
 					var_alias_group = create_raw_ssbo_variable_alias_group(aliased_access.raw_declarations, range_size, name);
 				else
@@ -4833,7 +4893,7 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 			{
 				// Partial coverage: emit a struct-typed view alongside the alias
 				// views so constant-offset accesses can hit the actual members.
-				structured_view_var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false);
+				structured_view_var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false, sb_view_kind);
 				decorate_variable(structured_view_var_id);
 				structured_layouts[structured_view_var_id] = std::move(sb_layout);
 			}
@@ -4884,6 +4944,17 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				builder.addDecoration(counter_var_id, spv::DecorationDescriptorSet,
 				                      vulkan_binding.counter_binding.descriptor_set);
 				builder.addDecoration(counter_var_id, spv::DecorationBinding, vulkan_binding.counter_binding.binding);
+				// Link the counter to the buffer variable it belongs to, so the
+				// decompiler can fold the atomics into Append()/Consume()/
+				// IncrementCounter() calls and hide the auxiliary resource.
+				spv::Id counter_parent = structured_view_var_id ? structured_view_var_id : var_id;
+				if (counter_parent)
+				{
+					builder.addExtension("SPV_GOOGLE_user_type");
+					String counter_marker = "hlsl.counterof.";
+					counter_marker += std::to_string(uint32_t(counter_parent)).c_str();
+					builder.addDecorationString(counter_var_id, spv::DecorationUserTypeGOOGLE, counter_marker.c_str());
+				}
 
 				auto &counter_ref = uav_index_to_counter[index];
 				counter_ref.var_id = counter_var_id;

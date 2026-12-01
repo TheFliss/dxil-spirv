@@ -23,8 +23,11 @@ if (DXIL_SPIRV_NATIVE_LLVM)
     set(WITH_POLLY OFF)
     set(LLVM_ENABLE_Z3_SOLVER OFF)
 
-    # Need to build out-of-tree.
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/llvm ${CMAKE_CURRENT_BINARY_DIR}/llvm_build EXCLUDE_FROM_ALL)
+    # Need to build out-of-tree.  When a prebuilt LLVM is available
+    # (LLVM_DIR points at its cmake package), skip building the submodule.
+    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/llvm/CMakeLists.txt)
+        add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/llvm ${CMAKE_CURRENT_BINARY_DIR}/llvm_build EXCLUDE_FROM_ALL)
+    endif()
 
     set(LLVM_DIR "${CMAKE_CURRENT_BINARY_DIR}/llvm_build/lib/cmake/llvm/")
 

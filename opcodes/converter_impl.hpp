@@ -258,6 +258,13 @@ private:
 	uint32_t raw_access_buffer_declarations_vecsize[unsigned(RawType::Count)][unsigned(RawWidth::Count)] = {};
 };
 
+enum class StructuredBufferViewKind
+{
+	Plain,
+	Append,
+	Consume
+};
+
 struct Converter::Impl
 {
 	DXIL_SPV_OVERRIDE_NEW_DELETE
@@ -656,7 +663,8 @@ struct Converter::Impl
 	spv::Id build_structured_buffer_element_type(SBLayoutNode &node);
 	spv::Id create_structured_buffer_view_variable(const StructuredBufferLayout &layout,
 	                                               uint32_t range_size, const String &name,
-	                                               bool read_only);
+	                                               bool read_only,
+	                                               StructuredBufferViewKind kind = StructuredBufferViewKind::Plain);
 
 	// Structural cbuffer support.  The block variable mirrors the HLSL
 	// declaration; constant register accesses resolve to member chains.

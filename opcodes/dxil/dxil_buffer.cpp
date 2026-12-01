@@ -1461,6 +1461,32 @@ static bool emit_physical_buffer_store_instruction(Converter::Impl &impl, const 
 // falls back to the scalar alias views below.
 // ---------------------------------------------------------------------------
 
+
+
+// Start a member access chain.  Arrayed (non-bindless) resources were indexed
+// into a per-element pointer by the handle stage; re-base the chain onto the
+// array variable so one flat access chain (var, array index, 0, element,
+// members...) is emitted, exactly like DXC -spirv.  This keeps the decompiled
+// HLSL free of the unnamed wrapper member (._m0) the intermediate pointer
+// would otherwise produce.
+
+
+// Dynamic element-offset store: DXC lowers "buffer[i] = s" into component-wise
+// rawBufferStores at offset i * stride.  Each component lands in exactly one
+// struct member of the dynamically indexed element, so the store can go
+// through the struct view just like the constant-offset case.
+
+
+// ---------------------------------------------------------------------------
+// Faithful StructuredBuffer member access.
+//
+// When DXC's element struct survived layout reconstruction (meta.structured_
+// layout_valid), rawBufferLoad/Store with a constant elementOffset is lowered
+// to an access-chain into the actual struct member, mirroring the SPIR-V DXC
+// itself emits for -spirv output.  Anything that does not map onto a member
+// falls back to the scalar alias views below.
+// ---------------------------------------------------------------------------
+
 bool structured_member_resolve(const Converter::Impl::SBLayoutNode &node, uint32_t offset, uint32_t size,
                                Vector<uint32_t> &indices,
                                const Converter::Impl::SBLayoutNode **leaf)
