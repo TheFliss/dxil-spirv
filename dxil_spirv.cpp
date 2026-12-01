@@ -557,8 +557,14 @@ static dxil_spv_bool remap_uav(void *userdata, const dxil_spv_uav_d3d_binding *b
 			else
 			{
 				vk_binding->counter_binding.bindless.use_heap = DXIL_SPV_FALSE;
-				vk_binding->counter_binding.set = 7;
-				vk_binding->counter_binding.binding = binding->d3d_binding.resource_index;
+				// D3D12 keeps the append/consume counter inside the UAV's own
+				// descriptor slot; allocating invented registers here (set 7)
+				// would collide with the application's real resources.  Reuse
+				// the parent's set/binding like the original shader does.
+				// The decompiled HLSL marks these declarations as auxiliary;
+				// DXC allocates the counter implicitly on the same register.
+				vk_binding->counter_binding.set = vk_binding->buffer_binding.set;
+				vk_binding->counter_binding.binding = vk_binding->buffer_binding.binding;
 			}
 
 			if (remapper->uav_counter_force_texel_buffer)

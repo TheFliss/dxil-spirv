@@ -2393,41 +2393,173 @@ static unsigned get_resource_image_component_count(const llvm::MDNode *resource)
 	return 1;
 }
 
-// DXC names multisampled texture wrappers with the sample count as the second
-// template argument, e.g. "%class.Texture2DMS<vector<float, 4>, 4>".  SPIR-V
-// cannot express the sample count in OpTypeImage, so it is carried out of band
-// through a UserTypeGOOGLE marker and rendered by the decompiler.
-static unsigned get_resource_ms_sample_count(const llvm::MDNode *resource)
+// DXC encodes the declared HLSL element type of textures and typed buffers in
+// the wrapper class name, e.g. "class.Texture2D<vector<float, 2> >",
+// "class.Buffer<uint>", "class.Texture2DMS<vector<float, 4>, 4>".  SPIR-V
+// cannot express the declared vector width of a sampled image (the Sampled
+// Type is always scalar and the format is Unknown) nor the sample count, so
+// both are carried out of band through a UserTypeGOOGLE marker rendered by
+// the decompiler:
+//     hlsl.texdecl.<type>.<vecsize>[.ms<samples>]
+// <type> keeps DXC's own spelling from the wrapper name, with LLVM integer
+// spellings mapped onto HLSL tokens ("short" -> int16_t, "long" -> int64_t).
+struct ResourceImageDeclInfo
 {
+	String type_name;
+	unsigned vecsize;
+	unsigned ms_count;
+};
+
+static String trim_type_name(String s)
+{
+	while (!s.empty() && isspace(static_cast<unsigned char>(s.front())))
+		s.erase(0, 1);
+	while (!s.empty() && isspace(static_cast<unsigned char>(s.back())))
+		s.pop_back();
+	return s;
+}
+
+static bool get_resource_image_decl_info(const llvm::MDNode *resource, ResourceImageDeclInfo *out)
+{
+	*out = {};
 	if (!resource || resource->getNumOperands() < 2)
-		return 0;
+		return false;
 	auto *cmd = llvm::dyn_cast<llvm::ConstantAsMetadata>(resource->getOperand(1));
 	if (!cmd)
-		return 0;
+		return false;
 	const llvm::Type *ty = cmd->getValue()->getType();
 	if (!ty || ty->getTypeID() != llvm::Type::TypeID::PointerTyID)
-		return 0;
+		return false;
 	ty = ty->getPointerElementType();
 	while (ty && ty->getTypeID() == llvm::Type::TypeID::ArrayTyID)
 		ty = ty->getArrayElementType();
 	if (!ty || ty->getTypeID() != llvm::Type::TypeID::StructTyID)
-		return 0;
+		return false;
 	auto *st = llvm::cast<llvm::StructType>(ty);
 	if (!st->hasName())
-		return 0;
-	const String &raw_name = st->getName();
-	if (raw_name.find("Texture2DMS") == String::npos)
-		return 0;
-	// The sample count is the trailing integer before the final '>'.
-	size_t end = raw_name.find_last_of('>');
-	if (end == String::npos || end == 0)
-		return 0;
-	size_t start = end;
-	while (start > 0 && isdigit(static_cast<unsigned char>(raw_name[start - 1])))
-		start--;
-	if (start == end)
-		return 0;
-	return unsigned(strtoul(raw_name.substr(start, end - start).c_str(), nullptr, 10));
+		return false;
+	const String &raw = st->getName();
+	// Only texture and typed buffer wrappers carry the declared element type.
+	if (raw.find("class.Texture") == String::npos && raw.find("class.Buffer") == String::npos)
+		return false;
+	size_t lt = raw.find('<');
+	if (lt == String::npos || raw.back() != '>')
+		return false;
+	String args = raw.substr(lt + 1, raw.size() - lt - 2);
+	// DXC writes "class.Texture2D<vector<float, 2> >" with a trailing space.
+	args = trim_type_name(args);
+
+	// Split depth-0 commas: "vector<float, 4>, 4" -> {"vector<float, 4>", "4"}.
+	Vector<String> parts;
+	{
+		unsigned depth = 0;
+		String cur;
+		for (char c : args)
+		{
+			if (c == '<' || c == '(')
+				depth++;
+			else if (c == '>' || c == ')')
+				depth--;
+			if (c == ',' && depth == 0)
+			{
+				parts.push_back(trim_type_name(cur));
+				cur.clear();
+			}
+			else
+				cur.push_back(c);
+		}
+		parts.push_back(trim_type_name(cur));
+	}
+
+	String elem = parts[0];
+	if (parts.size() >= 2)
+		out->ms_count = unsigned(strtoul(parts[1].c_str(), nullptr, 10));
+
+	// Element: "vector<T, N[, 1]>" or a bare scalar type.
+	unsigned vecsize = 1;
+	bool is_64bit = false;
+	if (elem.compare(0, 7, "vector<") == 0 && elem.back() == '>')
+	{
+		String inner = elem.substr(7, elem.size() - 8);
+		Vector<String> elems;
+		{
+			String cur;
+			for (char c : inner)
+			{
+				if (c == ',')
+				{
+					elems.push_back(trim_type_name(cur));
+					cur.clear();
+				}
+				else
+					cur.push_back(c);
+			}
+			elems.push_back(trim_type_name(cur));
+		}
+		if (elems.size() < 2)
+			return false;
+		// "vector<uint, 1, 1>": the third argument flags 64-bit elements.
+		if (elems.size() >= 3 && elems[2] == "1")
+			is_64bit = true;
+		vecsize = unsigned(strtoul(elems[1].c_str(), nullptr, 10));
+		elem = elems[0];
+	}
+	if (vecsize == 0 || vecsize > 4)
+		return false;
+
+	static const struct
+	{
+		const char *llvm_name;
+		const char *hlsl_name;
+	} type_map[] = {
+		{ "float", "float" }, { "int", "int" }, { "uint", "uint" }, { "unsigned int", "uint" },
+		{ "signed int", "int" }, { "double", "double" },
+		{ "half", "half" }, { "min16float", "min16float" }, { "min10float", "min10float" },
+		{ "min12int", "min12int" }, { "min16int", "min16int" }, { "min16uint", "min16uint" },
+		{ "short", "int16_t" }, { "ushort", "uint16_t" }, { "long", "int64_t" }, { "ulong", "uint64_t" },
+		{ "long long", "int64_t" }, { "unsigned long", "uint64_t" },
+		{ "unsigned long long", "uint64_t" }, { "signed long long", "int64_t" },
+		{ "float16_t", "float16_t" }, { "int16_t", "int16_t" }, { "uint16_t", "uint16_t" },
+		{ "int64_t", "int64_t" }, { "uint64_t", "uint64_t" },
+	};
+	String name;
+	for (auto &t : type_map)
+	{
+		if (elem == t.llvm_name)
+		{
+			name = t.hlsl_name;
+			break;
+		}
+	}
+	if (name.empty())
+		return false;
+	if (is_64bit)
+	{
+		if (elem == "uint")
+			name = "uint64_t";
+		else if (elem == "int")
+			name = "int64_t";
+		else
+			return false;
+	}
+
+	out->type_name = name;
+	out->vecsize = vecsize;
+	return true;
+}
+
+static String make_image_decl_marker(const ResourceImageDeclInfo &info)
+{
+	String marker = "hlsl.texdecl.";
+	marker += info.type_name;
+	marker += ".";
+	marker += std::to_string(info.vecsize).c_str();
+	if (info.ms_count > 0)
+	{
+		marker += ".ms";
+		marker += std::to_string(info.ms_count).c_str();
+	}
+	return marker;
 }
 
 // Builds a concrete storage image format from the DXIL component type and the
@@ -3837,11 +3969,14 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 			if (type_id)
 			{
 				ref.var_id = create_variable(storage, type_id, name.empty() ? nullptr : name.c_str());
-				unsigned ms_count = get_resource_ms_sample_count(srv);
-				if (ms_count > 0 && image_dimension_is_multisampled(resource_kind))
+				// Carry the declared element type (and sample count for MS
+				// textures) to the decompiler: OpTypeImage cannot express
+				// either, and the default rendering would show vec4 types.
+				ResourceImageDeclInfo decl_info;
+				if (get_resource_image_decl_info(srv, &decl_info))
 				{
 					builder.addExtension("SPV_GOOGLE_user_type");
-					std::string marker = "texture2dms." + std::to_string(ms_count);
+					String marker = make_image_decl_marker(decl_info);
 					builder.addDecorationString(ref.var_id, spv::DecorationUserTypeGOOGLE, marker.c_str());
 				}
 			}
@@ -4636,6 +4771,15 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				storage = spv::StorageClassUniformConstant;
 				var_id = create_variable(storage, type_id,
 				                         name.empty() ? nullptr : name.c_str());
+				// Carry the declared element type to the decompiler; the
+				// image format only reflects the accessed texel width.
+				ResourceImageDeclInfo decl_info;
+				if (get_resource_image_decl_info(uav, &decl_info))
+				{
+					builder.addExtension("SPV_GOOGLE_user_type");
+					String marker = make_image_decl_marker(decl_info);
+					builder.addDecorationString(var_id, spv::DecorationUserTypeGOOGLE, marker.c_str());
+				}
 
 				if (actual_component_type != effective_component_type && component_type_is_16bit(actual_component_type))
 					builder.addDecoration(var_id, spv::DecorationRelaxedPrecision);
@@ -4718,9 +4862,12 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				else
 				{
 					// Treat default as texel buffer, as it's the more compatible way of implementing buffer types in DXIL.
+					// The counter is always a scalar uint; the parent's format
+					// must not leak into it, otherwise the decompiler renders
+					// RWBuffer<uint2> and the atomics no longer type-check.
 					auto element_type_id = get_type_id(DXIL::ComponentType::U32, 1, 1);
 					type_id = builder.makeImageType(
-						element_type_id, spv::DimBuffer, false, false, false, 2, format);
+						element_type_id, spv::DimBuffer, false, false, false, 2, spv::ImageFormatR32ui);
 					counter_storage = spv::StorageClassUniformConstant;
 				}
 
