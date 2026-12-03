@@ -1233,13 +1233,22 @@ bool emit_texture_store_instruction_dispatch(Converter::Impl &impl, const llvm::
 	// Ignore write mask. We cannot do anything meaningful about it.
 	// The write mask must cover all components in the image, and there is no "sliced write" support for typed resources.
 
+	// The DXIL store ABI always carries four texel scalars, but the declared
+	// texel width of the resource is known.  Build only the declared lanes:
+	// the trailing ABI lanes are undefined duplicates which the image format
+	// discards, and a texel matching the image width (e.g. float2 for an
+	// Rg32f UAV) keeps the decompiled store free of truncating swizzles.
+	unsigned texel_components = 4;
+	if (meta.raw_component_vecsize == 1 || meta.raw_component_vecsize == 2 || meta.raw_component_vecsize == 4)
+		texel_components = meta.raw_component_vecsize;
+
 	Operation *op = impl.allocate(spv::OpImageWrite);
 
 	op->add_id(image_id);
 	op->add_id(impl.build_vector(builder.makeUintType(32), coord, num_coords_full));
 
-	spv::Id store_id = impl.build_vector(impl.get_type_id(instruction->getOperand(5)->getType()), write_values, 4);
-	store_id = impl.fixup_store_type_typed(meta.component_type, 4, store_id, instruction->getOperand(5)->getType());
+	spv::Id store_id = impl.build_vector(impl.get_type_id(instruction->getOperand(5)->getType()), write_values, texel_components);
+	store_id = impl.fixup_store_type_typed(meta.component_type, texel_components, store_id, instruction->getOperand(5)->getType());
 	op->add_id(store_id);
 	builder.addCapability(spv::CapabilityStorageImageWriteWithoutFormat);
 

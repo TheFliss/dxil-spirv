@@ -4981,6 +4981,16 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 					meta.component_type = aliased_access.primary_component_type;
 					meta.raw_component_vecsize = aliased_access.primary_raw_vecsize;
 				}
+				else if (resource_kind != DXIL::ResourceKind::RawBuffer &&
+				         resource_kind != DXIL::ResourceKind::StructuredBuffer &&
+				         resource_kind != DXIL::ResourceKind::TypedBuffer)
+				{
+					// Declared texel width of the image, from the DXC type
+					// table.  Texture stores write exactly these lanes; the
+					// trailing ABI scalars are undefined duplicates which the
+					// image format discards.
+					meta.raw_component_vecsize = get_resource_image_component_count(uav);
+				}
 				meta.structured_layout_valid = structured_view_var_id != 0;
 				meta.structured_view_var_id = structured_view_var_id;
 			}
