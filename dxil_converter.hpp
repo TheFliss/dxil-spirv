@@ -289,7 +289,8 @@ enum class Option : uint32_t
 	ShaderAbort = 55,
 	ConservativeSSBOVectorization = 56,
 	// 57 is removed.
-	HLSLFriendly = 58,
+	CooperativeMatrixMaintenance1Support = 58,
+	HLSLFriendly = 59,
 	Count
 };
 
