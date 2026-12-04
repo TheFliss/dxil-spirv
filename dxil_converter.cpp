@@ -1498,12 +1498,99 @@ static bool sb_build_node(Converter::Impl &impl, const llvm::Type *type, const S
 						member_name = field.name;
 					member_class = field.scalar_class;
 					member_matrix_major = field.matrix_major;
+					if (getenv("SB_DIAG") && depth == 0)
+					{
+						const llvm::Type *diag_inner =
+						    ety->getTypeID() == llvm::Type::TypeID::StructTyID && ety->getStructNumElements() == 1 &&
+		                            ety->getStructElementType(0)->getTypeID() == llvm::Type::TypeID::ArrayTyID
+		                        ? ety->getStructElementType(0)
+		                        : nullptr;
+						fprintf(stderr, "SB: member '%s' class=%u major=%u offset=%u wrapper=%d inner=%d\n",
+						        member_name.c_str(), member_class, member_matrix_major, field.offset,
+						        int(diag_inner != nullptr), diag_inner ? int(diag_inner->getArrayElementType()->getTypeID()) : -1);
+					}
 				}
 			}
 
-			if (!sb_build_node(impl, ety, member_name, child, depth + 1))
+			// Column-major matrix members: DXC wraps every matrix as an array
+			// of ROW vectors (float4x3 -> { [4 x <3 x float>] }) regardless of
+			// declared major-ness, but column-major buffers store one vector
+			// per column with stride = rows * scalar size.  The plain unwrap
+			// describes a row-major grid and rejects every whole-column access
+			// (e.g. the 16-byte column loads DXC emits for a float4x3 member);
+			// mirror the physical layout instead: an array of column vectors.
+			const llvm::Type *matrix_inner =
+			    ety->getTypeID() == llvm::Type::TypeID::StructTyID && ety->getStructNumElements() == 1 &&
+			            ety->getStructElementType(0)->getTypeID() == llvm::Type::TypeID::ArrayTyID &&
+			            ety->getStructElementType(0)->getArrayElementType()->getTypeID() ==
+			                llvm::Type::TypeID::VectorTyID
+			        ? ety->getStructElementType(0)
+			        : nullptr;
+			if (member_matrix_major == 2 && matrix_inner)
+			{
+				const llvm::Type *row_vec = matrix_inner->getArrayElementType();
+				const llvm::Type *scalar = row_vec->getVectorElementType();
+				uint32_t scalar_size = 0, scalar_align = 0;
+				if (sb_scalar_layout(impl, scalar, scalar_size, scalar_align))
+				{
+					uint32_t rows = unsigned(row_vec->getVectorNumElements());
+					uint32_t cols = unsigned(matrix_inner->getArrayNumElements());
+					Converter::Impl::SBLayoutNode col_scalar;
+					if (!sb_build_node(impl, scalar, member_name, col_scalar, depth + 1))
+						return false;
+					Converter::Impl::SBLayoutNode col;
+					col.kind = Converter::Impl::SBLayoutNode::Kind::Vector;
+					col.type = row_vec;
+					col.vector_count = rows;
+					col.align = scalar_align;
+					col.size = scalar_size * rows;
+					col.name = member_name;
+					col.children.push_back(std::move(col_scalar));
+					child.kind = Converter::Impl::SBLayoutNode::Kind::Array;
+					child.type = ety;
+					child.name = member_name;
+					child.align = col.align;
+					child.array_count = cols;
+					child.array_stride = sb_align_up(col.size, col.align);
+					child.size = child.array_stride * cols;
+					child.children.push_back(std::move(col));
+				}
+				else if (!sb_build_node(impl, ety, member_name, child, depth + 1))
+					return false;
+			}
+			else if (!sb_build_node(impl, ety, member_name, child, depth + 1))
 				return false;
 			sb_apply_scalar_class(child, member_class, member_matrix_major);
+			// Column-major matrices: the unwrap above yields an array of ROW
+			// vectors ([rows x <cols x T>]), but the buffer stores one vector
+			// per COLUMN (stride = rows * scalar size).  Rebuild the node as an
+			// array of column vectors so whole-column accesses resolve.
+			if (member_matrix_major == 2 && child.kind == Converter::Impl::SBLayoutNode::Kind::Array &&
+			    !child.children.empty() && child.children[0].kind == Converter::Impl::SBLayoutNode::Kind::Vector)
+			{
+				uint32_t rows = child.array_count;
+				uint32_t cols = child.children[0].vector_count;
+				uint32_t scalar_size = child.children[0].children.empty() ? 0u : child.children[0].children[0].size;
+				uint32_t scalar_align = child.children[0].align;
+				if (rows && cols && scalar_size)
+				{
+					Converter::Impl::SBLayoutNode col;
+					col.kind = Converter::Impl::SBLayoutNode::Kind::Vector;
+					col.type = child.children[0].type;
+					col.vector_count = rows;
+					col.align = scalar_align;
+					col.size = scalar_size * rows;
+					col.name = child.name;
+					if (!child.children[0].children.empty())
+						col.children.push_back(std::move(child.children[0].children[0]));
+					child.children.clear();
+					child.array_count = cols;
+					child.align = scalar_align;
+					child.array_stride = sb_align_up(col.size, col.align);
+					child.size = child.array_stride * cols;
+					child.children.push_back(std::move(col));
+				}
+			}
 
 			cursor = sb_align_up(cursor, child.align);
 			child.offset = cursor;
@@ -1518,7 +1605,6 @@ static bool sb_build_node(Converter::Impl &impl, const llvm::Type *type, const S
 		return false;
 	}
 }
-
 static String sb_strip_type_name(const llvm::Type *type)
 {
 	String name;
@@ -2704,7 +2790,9 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
                                         Converter::Impl::StructuredBufferLayout &out_layout)
 {
 	(void)read_only;
-	(void)name;
+	if (getenv("SB_DIAG"))
+		fprintf(stderr, "SB: diag resource '%s' stride=%u accesses=%zu dyn_offset=%d\n", name.c_str(), stride,
+		        tracking.structured_accesses.size(), int(tracking.has_structured_dynamic_offset));
 	out_layout = {};
 	full_coverage = false;
 	if (resource_kind != DXIL::ResourceKind::StructuredBuffer || storage != spv::StorageClassStorageBuffer)
@@ -2795,10 +2883,27 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 	// emitter cannot express would fall back to flat scalar chains rooted at
 	// the struct view, which is invalid SPIR-V.
 	full_coverage = !tracking.has_structured_dynamic_offset;
+	if (getenv("SB_DIAG"))
+	{
+		std::function<void(const Converter::Impl::SBLayoutNode &, unsigned)> dump =
+		    [&](const Converter::Impl::SBLayoutNode &n, unsigned d) {
+			    fprintf(stderr, "SB: node %*s kind=%d name='%s' off=%u size=%u align=%u vecs=%u arrc=%u arrs=%u\n",
+			            d * 2, "", int(n.kind), n.name.c_str(), n.offset, n.size, n.align, n.vector_count,
+			            n.array_count, n.array_stride);
+			    for (auto &c : n.children)
+				    dump(c, d + 1);
+		    };
+		dump(out_layout.root, 0);
+	}
 	for (auto &access : tracking.structured_accesses)
 	{
 		if (access.offset + access.size > stride)
+		{
+			if (getenv("SB_DIAG"))
+				fprintf(stderr, "SB: diag '%s' access offset=%u size=%u out of range (stride=%u)\n", name.c_str(),
+				        access.offset, access.size, stride);
 			return false;
+		}
 		Vector<Vector<uint32_t>> chunk_indices;
 		Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
 		Vector<uint32_t> chunk_lane_starts, chunk_lane_counts;
@@ -2806,7 +2911,12 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 		// and the covered lanes extracted); stores must tile whole leaves.
 		if (!structured_resolve_span(out_layout.root, access.offset, access.size, chunk_indices,
 		                             chunk_leaves, chunk_lane_starts, chunk_lane_counts, !access.is_store))
+		{
+			if (getenv("SB_DIAG"))
+				fprintf(stderr, "SB: diag '%s' access offset=%u size=%u store=%d FAILED member resolve\n",
+				        name.c_str(), access.offset, access.size, int(access.is_store));
 			full_coverage = false;
+		}
 	}
 
 	return true;
