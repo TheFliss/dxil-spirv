@@ -1926,14 +1926,33 @@ struct UBOTypeBuilder
 			{
 				auto &child = node.children[i];
 				b.addMemberDecoration(node.type_id, i, spv::DecorationOffset, child.offset);
+				// Matrix members need MatrixStride + majorness, whether bare
+				// or inside (nested) arrays: an explicitly laid out Block must
+				// carry MatrixStride on every matrix member even through
+				// array nesting, or SPIRV-Tools rejects the module.
+				const Converter::Impl::SBLayoutNode *matrix_node = nullptr;
 				if (child.kind == Converter::Impl::SBLayoutNode::Kind::Matrix)
 				{
-					b.addMemberDecoration(node.type_id, i, spv::DecorationMatrixStride, child.array_stride);
+					matrix_node = &child;
+				}
+				else if (child.kind == Converter::Impl::SBLayoutNode::Kind::Array)
+				{
+					const Converter::Impl::SBLayoutNode *elem = &child;
+					while (elem->kind == Converter::Impl::SBLayoutNode::Kind::Array &&
+					       !elem->children.empty())
+						elem = &elem->children[0];
+					if (elem->kind == Converter::Impl::SBLayoutNode::Kind::Matrix)
+						matrix_node = elem;
+				}
+				if (matrix_node)
+				{
+					b.addMemberDecoration(node.type_id, i, spv::DecorationMatrixStride,
+					                      matrix_node->array_stride);
 					// DXC inverts the majorness in its SPIR-V output (HLSL
 					// row_major becomes OpDecorate ColMajor); spirv-cross
 					// flips it back when rendering HLSL declarations.
 					b.addMemberDecoration(node.type_id, i,
-					                      child.matrix_major == 2 ? spv::DecorationRowMajor :
+					                      matrix_node->matrix_major == 2 ? spv::DecorationRowMajor :
 					                      spv::DecorationColMajor);
 				}
 				if (!child.name.empty())
