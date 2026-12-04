@@ -2570,7 +2570,10 @@ static bool get_resource_image_decl_info(const llvm::MDNode *resource, ResourceI
 		return false;
 	const String &raw = st->getName();
 	// Only texture and typed buffer wrappers carry the declared element type.
-	if (raw.find("class.Texture") == String::npos && raw.find("class.Buffer") == String::npos)
+	// RW variants spell "class.RWTexture2D<...>" / "class.RWBuffer<...>", so a
+	// plain "class.Texture"/"class.Buffer" prefix misses every UAV image and
+	// the decompiler would render its declared width as vec4.
+	if (raw.find("Texture") == String::npos && raw.find("Buffer") == String::npos)
 		return false;
 	size_t lt = raw.find('<');
 	if (lt == String::npos || raw.back() != '>')

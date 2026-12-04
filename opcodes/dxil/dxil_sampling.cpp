@@ -1239,7 +1239,8 @@ bool emit_texture_store_instruction_dispatch(Converter::Impl &impl, const llvm::
 	// discards, and a texel matching the image width (e.g. float2 for an
 	// Rg32f UAV) keeps the decompiled store free of truncating swizzles.
 	unsigned texel_components = 4;
-	if (meta.raw_component_vecsize == 1 || meta.raw_component_vecsize == 2 || meta.raw_component_vecsize == 4)
+	if (meta.raw_component_vecsize == 1 || meta.raw_component_vecsize == 2 ||
+	    meta.raw_component_vecsize == 3 || meta.raw_component_vecsize == 4)
 		texel_components = meta.raw_component_vecsize;
 
 	Operation *op = impl.allocate(spv::OpImageWrite);
