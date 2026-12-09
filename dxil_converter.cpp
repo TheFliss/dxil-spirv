@@ -4217,10 +4217,19 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
 				structured_view_var_id = ref.var_id;
 				structured_layouts[structured_view_var_id] = std::move(sb_layout);
 			}
-			else if (sb_valid)
+			// Partial coverage must NOT emit a struct-typed view alongside the
+			// alias views: two OpVariables on one descriptor slot are legal
+			// SPIR-V, but decompiled HLSL cannot declare the same resource
+			// twice, and the mixed byte/structured accesses would have to be
+			// merged late.  With one raw view per resource every access keeps
+			// its plain byte math; a fully-covered resource still gets its
+			// member-mapped view from the branch above.  Unreferenced raw
+			// alias leftovers of a full-coverage view are pruned at finalize
+			// (Builder::pruneUnreferencedGlobals).
+			// DXIL_SPIRV_PARTIAL_SB_VIEWS=1 restores the alias view behavior
+			// for debugging (decompiled HLSL then declares the resource twice).
+			else if (getenv("DXIL_SPIRV_PARTIAL_SB_VIEWS") && sb_valid)
 			{
-				// Partial coverage: emit a struct-typed view alongside the alias
-				// views so constant-offset accesses can hit the actual members.
 				structured_view_var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, true);
 				decorate_variable(structured_view_var_id);
 				structured_layouts[structured_view_var_id] = std::move(sb_layout);
@@ -5021,10 +5030,17 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 				structured_view_var_id = var_id;
 				structured_layouts[structured_view_var_id] = std::move(sb_layout);
 			}
-			else if (sb_valid)
+			// Partial coverage must NOT emit a struct-typed view alongside the
+			// alias views: two OpVariables on one descriptor slot are legal
+			// SPIR-V, but decompiled HLSL cannot declare the same resource
+			// twice, and the mixed byte/structured accesses would have to be
+			// merged late.  A fully-covered resource keeps its member-mapped
+			// view from the branch above; unreferenced leftovers are pruned at
+			// finalize (Builder::pruneUnreferencedGlobals).
+			// DXIL_SPIRV_PARTIAL_SB_VIEWS=1 restores the alias view behavior
+			// for debugging (decompiled HLSL then declares the resource twice).
+			else if (getenv("DXIL_SPIRV_PARTIAL_SB_VIEWS") && sb_valid)
 			{
-				// Partial coverage: emit a struct-typed view alongside the alias
-				// views so constant-offset accesses can hit the actual members.
 				structured_view_var_id = create_structured_buffer_view_variable(sb_layout, range_size, name, false, sb_view_kind);
 				decorate_variable(structured_view_var_id);
 				structured_layouts[structured_view_var_id] = std::move(sb_layout);

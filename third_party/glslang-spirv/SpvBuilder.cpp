@@ -1296,6 +1296,200 @@ void Builder::removeLocalVariables(const dxil_spv::UnorderedSet<spv::Id> &ids)
     buildPoint->getParent().removeLocalVariables(ids);
 }
 
+void Builder::pruneUnreferencedGlobals()
+{
+    // Drop module-scope variables that no emitted code can ever reach.
+    // Speculative views of structured buffers (byte-addressable aliases next
+    // to a structured view, or the reverse) are declared eagerly, but only
+    // one of the pair is ever chained into by the emitted body; the unused
+    // twin ends up with zero references and only pollutes the module with a
+    // second OpVariable on the same descriptor slot, which decompiled HLSL
+    // cannot even express.
+    //
+    // A variable is dead when nothing uses it.  Real uses are operand words
+    // of function-body instructions, constant/type words and decorations on
+    // other targets.  A variable's own name, decorations and entry-point
+    // interface entry keep nothing alive; they are dropped together with it.
+    //
+    // Pure value ops whose results nobody reads (the dead view's chain+load
+    // pairs) are erased first so their pointers stop keeping variables
+    // alive; the pass iterates to a fixed point.
+
+    auto is_pure_value_op = [](Op op) {
+        switch (op)
+        {
+        case OpAccessChain:
+        case OpInBoundsAccessChain:
+        case OpPtrAccessChain:
+        case OpUntypedAccessChainKHR:
+        case OpLoad:
+        case OpCompositeExtract:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    auto scan_operands = [&](const std::unique_ptr<Instruction> &inst, auto &&sink) {
+        for (unsigned i = 0; i < (unsigned)inst->getNumOperands(); i++)
+            sink(inst->getIdOperand(i));
+    };
+
+    // Everything an emitted function body can reference.
+    auto scan_body_uses = [&]() {
+        dxil_spv::Set<Id> referenced;
+        for (auto &fn : functions)
+            for (auto *block : fn->getBlocks())
+                for (auto &inst : block->getInstructions())
+                    scan_operands(inst, [&](Id word) { referenced.insert(word); });
+        return referenced;
+    };
+
+    // Drop unreferenced chain+load pairs so a dead view loses its last code
+    // references.  Erasing an unreferenced load frees its pointer chain, the
+    // next round frees the chain itself, and so on backwards through the
+    // chain tree.  Decorations and names attached to the erased results are
+    // dropped as well, or the dumped OpDecorate would reference ids that no
+    // longer have a definition.
+    dxil_spv::Set<Id> erased_results;
+    for (unsigned round = 0; round < 256; round++)
+    {
+        auto referenced = scan_body_uses();
+        bool changed = false;
+        for (auto &fn : functions)
+        {
+            for (auto *block : fn->getBlocks())
+            {
+                auto &instructions = block->getInstructionsForMutation();
+                for (size_t i = instructions.size(); i; i--)
+                {
+                    auto &inst = instructions[i - 1];
+                    if (inst->getResultId() != NoResult && is_pure_value_op(inst->getOpCode()) &&
+                        referenced.count(inst->getResultId()) == 0)
+                    {
+                        erased_results.insert(inst->getResultId());
+                        instructions.erase(instructions.begin() + (i - 1));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed)
+            break;
+    }
+    if (!erased_results.empty())
+    {
+        auto erase_matching = [](auto &vec, auto &&pred) {
+            vec.erase(std::remove_if(begin(vec), end(vec), pred), end(vec));
+        };
+        erase_matching(decorations, [&](const auto &inst) {
+            return inst->getNumOperands() > 0 && erased_results.count(inst->getIdOperand(0)) != 0;
+        });
+        erase_matching(names, [&](const auto &inst) {
+            return inst->getNumOperands() > 0 && erased_results.count(inst->getIdOperand(0)) != 0;
+        });
+        for (auto id : erased_results)
+            module.unmapInstruction(id);
+    }
+
+    // Module-level sections.  The entry-point interface is deliberately not
+    // scanned: being listed there is not a use.
+    auto referenced = scan_body_uses();
+    for (auto &inst : constantsTypesGlobals)
+    {
+        if (inst->getOpCode() == OpVariable)
+        {
+            // Skip the storage-class literal; initializer operands are ids.
+            for (unsigned i = 1; i < (unsigned)inst->getNumOperands(); i++)
+                referenced.insert(inst->getIdOperand(i));
+        }
+        else
+        {
+            if (inst->getTypeId() != NoType)
+                referenced.insert(inst->getTypeId());
+            if (inst->getResultId() != NoResult)
+                referenced.insert(inst->getResultId());
+            scan_operands(inst, [&](Id word) { referenced.insert(word); });
+        }
+    }
+    // Decorations and names on the variable itself do not count; operands
+    // after the target might reference it from another instruction's
+    // decoration (rare), which is a real use and keeps it alive.
+    for (auto &inst : decorations)
+        for (unsigned i = 1; i < (unsigned)inst->getNumOperands(); i++)
+            referenced.insert(inst->getIdOperand(i));
+    for (auto &inst : names)
+        for (unsigned i = 1; i < (unsigned)inst->getNumOperands(); i++)
+            referenced.insert(inst->getIdOperand(i));
+    for (auto &inst : executionModes)
+        scan_operands(inst, [&](Id word) { referenced.insert(word); });
+    for (auto &inst : lines)
+        scan_operands(inst, [&](Id word) { referenced.insert(word); });
+
+    dxil_spv::Set<Id> dead;
+    for (auto &inst : constantsTypesGlobals)
+    {
+        if (inst->getOpCode() != OpVariable || inst->getResultId() == NoResult ||
+            inst->getNumOperands() == 0)
+            continue;
+        auto storage = static_cast<StorageClass>(inst->getImmediateOperand(0));
+        // Stage in/out interface variables are part of the shader contract;
+        // never prune them even if the body never touches them.
+        if (storage == StorageClassInput || storage == StorageClassOutput)
+            continue;
+        if (referenced.count(inst->getResultId()) == 0)
+            dead.insert(inst->getResultId());
+    }
+    if (dead.empty())
+        return;
+
+    auto erase_matching = [](auto &vec, auto &&pred) {
+        vec.erase(std::remove_if(begin(vec), end(vec), pred), end(vec));
+    };
+
+    erase_matching(constantsTypesGlobals, [&](const auto &inst) {
+        return inst->getOpCode() == OpVariable && inst->getResultId() != NoResult &&
+               dead.count(inst->getResultId()) != 0;
+    });
+    erase_matching(decorations, [&](const auto &inst) {
+        return inst->getNumOperands() > 0 && dead.count(inst->getIdOperand(0)) != 0;
+    });
+    erase_matching(names, [&](const auto &inst) {
+        return inst->getNumOperands() > 0 && dead.count(inst->getIdOperand(0)) != 0;
+    });
+
+    // The interface list lives in the OpEntryPoint operands after the
+    // entry-point name.  The name is a null-terminated string packed into
+    // words, so the first operand word containing a zero byte ends it.
+    for (auto &entryPoint : entryPoints)
+    {
+        auto &operands = entryPoint->getOperandsForMutation();
+        size_t name_end = operands.size();
+        for (size_t i = 2; i < operands.size(); i++)
+        {
+            unsigned int word = operands[i];
+            if ((word & 0x000000ffu) == 0u || (word & 0x0000ff00u) == 0u ||
+                (word & 0x00ff0000u) == 0u || (word & 0xff000000u) == 0u)
+            {
+                name_end = i;
+                break;
+            }
+        }
+
+        dxil_spv::Vector<Id> survivors;
+        survivors.reserve(operands.size());
+        for (size_t i = 0; i < operands.size(); i++)
+            if (i <= name_end || dead.count(operands[i]) == 0)
+                survivors.push_back(operands[i]);
+        if (survivors.size() != operands.size())
+            operands = std::move(survivors);
+    }
+
+    // The builder's id map must not keep dangling pointers around.
+    for (auto id : dead)
+        module.unmapInstruction(id);
+}
+
 bool Builder::hasDecoration(spv::Id id, spv::Decoration decoration) const
 {
     for (auto &dec : decorations)

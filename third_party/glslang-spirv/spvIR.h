@@ -129,6 +129,7 @@ public:
     Id getTypeId() const { return typeId; }
     Id getIdOperand(int op) const { return operands[op]; }
     void setIdOperand(int op, spv::Id id) { operands[op] = id; }
+    dxil_spv::Vector<Id>& getOperandsForMutation() { return operands; }
     unsigned int getImmediateOperand(int op) const { return operands[op]; }
 
     // Write out the binary form.
@@ -185,6 +186,9 @@ public:
     const dxil_spv::Vector<Block*>& getPredecessors() const { return predecessors; }
     const dxil_spv::Vector<Block*>& getSuccessors() const { return successors; }
     const dxil_spv::Vector<std::unique_ptr<Instruction> >& getInstructions() const {
+        return instructions;
+    }
+    dxil_spv::Vector<std::unique_ptr<Instruction> >& getInstructionsForMutation() {
         return instructions;
     }
     void setUnreachable() { unreachable = true; }
@@ -354,6 +358,12 @@ public:
     }
 
     void addFunction(Function *fun) { functions.push_back(fun); }
+
+    void unmapInstruction(Id id)
+    {
+        if (id < idToInstruction.size())
+            idToInstruction[id] = nullptr;
+    }
 
     void mapInstruction(Instruction *instruction)
     {

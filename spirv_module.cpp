@@ -51,6 +51,7 @@ struct SPIRVModule::Impl : BlockEmissionInterface
 	void emit_entry_point(spv::ExecutionModel model, const char *name, bool physical_storage,
 	                      spv::MemoryModel memory_model);
 	bool finalize_spirv(Vector<uint32_t> &spirv);
+	void prune_unreferenced_globals();
 
 	void register_block(CFGNode *node) override;
 	void emit_basic_block(CFGNode *node) override;
@@ -3439,8 +3440,19 @@ bool SPIRVModule::Impl::spirv_requires_14() const
 	}
 }
 
+void SPIRVModule::Impl::prune_unreferenced_globals()
+{
+	if (getenv("DXIL_SPIRV_NO_PRUNE"))
+		return;
+	// See Builder::pruneUnreferencedGlobals(): drop speculative alias views
+	// (and their chains/names/decorations/interface entries) that the emitted
+	// body never references, so no descriptor slot is declared twice.
+	builder.pruneUnreferencedGlobals();
+}
+
 bool SPIRVModule::Impl::finalize_spirv(Vector<uint32_t> &spirv)
 {
+	prune_unreferenced_globals();
 	spirv.clear();
 
 	mark_error = false;

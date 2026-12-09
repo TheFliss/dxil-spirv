@@ -279,6 +279,7 @@ public:
     void addDecorationString(Id, Decoration, const char* value);
     void removeDecorations(const dxil_spv::UnorderedSet<spv::Id> &ids);
     void removeLocalVariables(const dxil_spv::UnorderedSet<spv::Id> &ids);
+    void pruneUnreferencedGlobals();
     bool hasDecoration(Id, Decoration) const;
     void addUniqueDecoration(Id, Decoration, int num = -1);
     void addMemberDecoration(Id, unsigned int member, Decoration, int num = -1);
