@@ -2085,12 +2085,24 @@ struct UBOTypeBuilder
 				{
 					b.addMemberDecoration(node.type_id, i, spv::DecorationMatrixStride,
 					                      matrix_node->array_stride);
-					// DXC inverts the majorness in its SPIR-V output (HLSL
-					// row_major becomes OpDecorate ColMajor); spirv-cross
-					// flips it back when rendering HLSL declarations.
-					b.addMemberDecoration(node.type_id, i,
-					                      matrix_node->matrix_major == 2 ? spv::DecorationRowMajor :
-					                      spv::DecorationColMajor);
+					// Always decorate square matrix members as ColMajor.
+					// DXC packs the storage as one 16-byte vector per
+					// MatrixStride chunk regardless of the declared
+					// majorness, and for square matrices a column and a row
+					// occupy the same bytes, so the chunk the shader loads
+					// (m[i]) must resolve to bytes 16*i.  A ColMajor
+					// decoration makes OpAccessChain {i} address exactly
+					// that chunk, and spirv-cross renders "row_major" in the
+					// HLSL declaration, which makes dxc read m[i] at the same
+					// bytes.  The previous translation inverted the RDEF
+					// majorness (column_major -> RowMajor), which rendered
+					// "column_major" in the HLSL declaration and made dxc
+					// treat m[i] as a strided gather of one scalar per
+					// chunk -- transposing the matrix in the recompiled
+					// shader (PreBlasSkinning bones[8] skinning).
+					// NOTE: non-square matrices would need per-majorness
+					// storage mirroring; none appear in these shaders.
+					b.addMemberDecoration(node.type_id, i, spv::DecorationColMajor);
 				}
 				if (!child.name.empty())
 					b.addMemberName(node.type_id, i, child.name.c_str());
