@@ -1629,7 +1629,10 @@ bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t
 		if (cursor + leaf->size > end)
 		{
 			// Partial tail: the access granularity must split the leaf evenly.
-			if (!allow_partial_tail || leaf->size % lanes != 0 || remaining % lanes != 0)
+			// The granularity is the lane size, not the lane count: a half3
+			// load (6 bytes, 3 lanes of 2) out of a half4 member is fine and
+			// must not be rejected by a spurious remaining % lanes check.
+			if (!allow_partial_tail || leaf->size % lanes != 0)
 				return false;
 			uint32_t lane_bytes = leaf->size / lanes;
 			if (remaining % lane_bytes != 0)
