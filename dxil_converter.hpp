@@ -980,6 +980,19 @@ struct OptionConservativeSSBOVectorization : OptionBase
 	bool enabled = false;
 };
 
+struct OptionCooperativeMatrixMaintenance1Support : OptionBase
+{
+	OptionCooperativeMatrixMaintenance1Support()
+		: OptionBase(Option::CooperativeMatrixMaintenance1Support)
+	{
+	}
+
+	bool reductions = false;
+	bool conversions = false;
+	bool per_element_operations = false;
+	bool get_coordinate = false;
+};
+
 struct DescriptorTableEntry
 {
 	ResourceClass type;

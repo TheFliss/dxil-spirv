@@ -4930,9 +4930,14 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
 		if (shader_analysis.require_uav_thread_group_coherence && access_meta.has_written && access_meta.has_read)
 		{
 			if (execution_mode_meta.memory_model == spv::MemoryModelGLSL450)
+			{
 				globally_coherent = true;
-			else if (execution_mode_meta.memory_model == spv::MemoryModelVulkan && !globally_coherent)
+			}
+			else if (execution_mode_meta.memory_model == spv::MemoryModelVulkan && !globally_coherent &&
+			         stage_supports_workgroups(*this))
+			{
 				locally_coherent = true;
+			}
 		}
 
 		if (resource_kind == DXIL::ResourceKind::FeedbackTexture2D ||
@@ -6944,7 +6949,8 @@ bool Converter::Impl::emit_global_heaps()
 		if (execution_mode_meta.memory_model == spv::MemoryModelVulkan &&
 		    info.type == DXIL::ResourceType::UAV &&
 		    !annotation->coherent && !annotation->rov &&
-		    shader_analysis.require_uav_thread_group_coherence)
+		    shader_analysis.require_uav_thread_group_coherence &&
+		    stage_supports_workgroups(*this))
 		{
 			locally_coherent = true;
 		}
@@ -13371,6 +13377,13 @@ void Converter::Impl::set_option(const OptionBase &cap)
 	{
 		auto &c = static_cast<const OptionConservativeSSBOVectorization &>(cap);
 		options.conservative_ssbo_vectorization = c.enabled;
+		break;
+	}
+
+	case Option::CooperativeMatrixMaintenance1Support:
+	{
+		auto &maint1 = static_cast<const OptionCooperativeMatrixMaintenance1Support &>(cap);
+		options.coopmat1 = maint1;
 		break;
 	}
 
