@@ -227,17 +227,20 @@ struct AccessTracking
 	// of loads/stores with a compile-time constant elementOffset, used to
 	// decide whether a faithful struct-typed SSBO view can replace the scalar
 	// alias views.
-	void record_structured_access(uint32_t byte_offset, uint32_t size, bool is_store)
+	void record_structured_access(uint32_t byte_offset, uint32_t size, bool is_store,
+	                              const llvm::CallInst *call = nullptr)
 	{
 		for (auto &access : structured_accesses)
 		{
 			if (access.offset == byte_offset && access.size == size)
 			{
 				access.is_store = access.is_store || is_store;
+				if (!access.call)
+					access.call = call;
 				return;
 			}
 		}
-		structured_accesses.push_back({ byte_offset, size, is_store });
+		structured_accesses.push_back({ byte_offset, size, is_store, call });
 	}
 
 	bool has_structured_dynamic_offset = false;
@@ -249,6 +252,10 @@ struct AccessTracking
 		// neighbouring members); loads may read into the enclosing leaf and
 		// extract, so they can be covered by the struct view alone.
 		bool is_store = false;
+		// The RawBufferLoad/Store call this record was collected from.  Used
+		// to recover integer member signedness from the IR consumers (sext /
+		// signed icmp), which the reflection annotations lose.
+		const llvm::CallInst *call = nullptr;
 	};
 	Vector<StructuredAccess> structured_accesses;
 
@@ -688,6 +695,24 @@ struct Converter::Impl
 	                                   Vector<uint32_t> &chain, uint32_t &base_reg,
 	                                   const SBLayoutNode *&elem) const;
 
+	// Affine analysis of a dynamic register index: reg = mul * v + add, where
+	// any non-affine subexpression becomes the variable v.  Keeps structural
+	// cbuffer loads on named members when the dynamic register walks an array
+	// member (e.g. denoisingParams[i] decoded from a root-constant selector).
+	bool ubo_analyze_affine_reg_index(const llvm::Value *value, int64_t &mul, int64_t &add,
+	                                  uint64_t &var_align) const;
+
+	// Locates an array member with a 16-byte multiple stride which contains
+	// every register window the affine index (reg = mul * v + add) can reach,
+	// with the window always landing on the same element-relative byte offset.
+	// Returns the static member chain to the array, its base register, the
+	// element stride in registers, the constant in-element byte offset and
+	// the element node.
+	bool ubo_find_affine_dynamic_array(const SBLayoutNode &root, int64_t reg_mul, int64_t reg_add,
+	                                   uint64_t var_align, uint32_t window_size, Vector<uint32_t> &chain,
+	                                   uint32_t &base_reg, uint32_t &elem_stride_regs, uint32_t &elem_local,
+	                                   const SBLayoutNode *&elem) const;
+
 	// Reinterprets a value loaded from a structural block member into the
 	// legacy CBuffer ABI lane type: bitcast for same-width signed/unsigned
 	// differences, FConvert for float width changes, S/UConvert for widening
@@ -721,6 +746,13 @@ struct Converter::Impl
 		// HLSL-friendly structured cbuffer: one entry per 16-byte register
 		// window; CBufferLoadLegacy(regIndex) becomes AccessChain { 0, regIndex }.
 		Vector<HLSLWindowInfo> hlsl_windows;
+
+		// The block is a single array-of-vec4 member (one element per register
+		// window) instead of one named member per window.  Required when the
+		// shader loads registers with a dynamic index: struct members need
+		// constant indices in SPIR-V, arrays do not.  hlsl_windows keeps its
+		// per-window type info (all vec4 f32) for bounds and bitcast decisions.
+		bool hlsl_window_array = false;
 
 		// Faithful HLSL cbuffer: the uniform block mirrors the declared struct
 		// tree (cbuffer packing rules), and CBufferLoadLegacy with constant

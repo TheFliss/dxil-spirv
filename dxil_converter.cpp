@@ -946,6 +946,89 @@ static void hlsl_collect_annotated_leaves(const ReflectionAnnotationTable &table
 	}
 }
 
+
+struct UBOLoadInfo
+{
+	const llvm::CallInst *call;
+	uint32_t reg_index; // ~0u for dynamic register indices
+	unsigned lane_count;
+	unsigned lane_bytes;
+};
+
+// Collect the CBufferLoadLegacy calls that address one cbuffer.  Returns
+// false when an access cannot be attributed (caller must fall back).
+static bool ubo_collect_cbv_legacy_loads(Converter::Impl &impl, const llvm::Module &module,
+                                         uint32_t cbv_index, Vector<UBOLoadInfo> &loads)
+{
+	for (const llvm::Function *func : module)
+	{
+		for (llvm::BasicBlock &bb : *func)
+		{
+			for (llvm::Instruction &inst : bb)
+			{
+				const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+				if (!call || !value_is_dx_op_instrinsic(call, DXIL::Op::CBufferLoadLegacy))
+					continue;
+
+				// Handles come from either the legacy dx.op.createHandle pattern
+				// or the metadata dx.op.createHandleForLib pattern; the cbv index
+				// map filled by the analysis pass covers both.
+				uint32_t load_cbv_index;
+				auto idx_itr = impl.llvm_value_to_cbv_resource_index_map.find(call->getOperand(1));
+				if (idx_itr != impl.llvm_value_to_cbv_resource_index_map.end())
+				{
+					load_cbv_index = idx_itr->second;
+				}
+				else
+				{
+					const auto *handle_call = llvm::dyn_cast<llvm::CallInst>(call->getOperand(1));
+					if (!handle_call || !value_is_dx_op_instrinsic(handle_call, DXIL::Op::CreateHandle))
+						return false;
+
+					uint32_t resource_class, range_id;
+					if (!get_constant_operand(handle_call, 1, &resource_class) ||
+					    !get_constant_operand(handle_call, 2, &range_id))
+						return false;
+					if (resource_class != unsigned(DXIL::ResourceType::CBV))
+						continue;
+					load_cbv_index = range_id;
+				}
+				if (load_cbv_index != cbv_index)
+					continue;
+
+				uint32_t reg_index;
+				bool dynamic = !get_constant_operand(call, 2, &reg_index);
+
+				auto *result_type = call->getType();
+				if (!type_is_composite_return_value(result_type))
+					return false;
+				auto *component = get_composite_element_type(result_type);
+
+				UBOLoadInfo info = {};
+				info.call = call;
+				info.reg_index = dynamic ? ~0u : reg_index;
+				if (type_is_16bit(component))
+				{
+					info.lane_count = 8;
+					info.lane_bytes = 2;
+				}
+				else if (type_is_64bit(component))
+				{
+					info.lane_count = 2;
+					info.lane_bytes = 8;
+				}
+				else
+				{
+					info.lane_count = 4;
+					info.lane_bytes = 4;
+				}
+				loads.push_back(info);
+			}
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 bool Converter::Impl::build_hlsl_friendly_ubo_type(const llvm::Type *cbv_type, unsigned cbv_size,
@@ -1090,9 +1173,63 @@ spv::Id Converter::Impl::create_hlsl_friendly_ubo_variable(const llvm::MDNode *c
 	if (spv::Id structural = try_create_structural_ubo_variable(cbv_type, range_size, cbv_size,
 	                                                            name, cbv_index))
 		return structural;
+
+	// A dynamic register index cannot address named struct members in
+	// SPIR-V.  Emit the block as one array-of-vec4 member (one element per
+	// 16-byte register window) so the load becomes a runtime AccessChain,
+	// instead of a select tree that materializes every cbuffer register.
+	Vector<UBOLoadInfo> dynamic_scan;
+	bool has_dynamic_load = false;
+	if (ubo_collect_cbv_legacy_loads(*this, bitcode_parser.get_module(), cbv_index, dynamic_scan))
+	{
+		for (auto &load : dynamic_scan)
+		{
+			if (load.reg_index == ~0u)
+			{
+				has_dynamic_load = true;
+				break;
+			}
+		}
+	}
+
 	HLSLFriendlyUBO ubo = {};
-	if (!build_hlsl_friendly_ubo_type(cbv_type, cbv_size, name, ubo))
+	bool use_window_array = has_dynamic_load && range_size == 1;
+	if (!use_window_array && !build_hlsl_friendly_ubo_type(cbv_type, cbv_size, name, ubo))
 		return 0;
+
+	spv::Id var_id;
+	if (use_window_array)
+	{
+		// Array-of-windows block: struct { float4 windows[N]; }.
+		unsigned num_windows = (cbv_size + 15) / 16;
+		spv::Id vec4_type = builder.makeVectorType(builder.makeFloatType(32), 4);
+		spv::Id array_type = builder.makeArrayType(vec4_type, builder.makeUintConstant(num_windows), 0);
+		builder.addDecoration(array_type, spv::DecorationArrayStride, 16);
+		spv::Id block_type = get_struct_type({array_type}, 0, (name + "Block").c_str());
+		builder.addMemberDecoration(block_type, 0, spv::DecorationOffset, 0);
+		builder.addDecoration(block_type, spv::DecorationBlock);
+		builder.addMemberName(block_type, 0, "_m0");
+
+		var_id = create_variable(spv::StorageClassUniform, block_type,
+		                         name.empty() ? nullptr : name.c_str());
+
+		auto &meta = handle_to_resource_meta[var_id];
+		meta = {};
+		meta.kind = DXIL::ResourceKind::CBuffer;
+		meta.var_id = var_id;
+		meta.storage = spv::StorageClassUniform;
+		meta.hlsl_window_array = true;
+		// Uniform vec4-f32 window info for bounds checks and bitcast decisions.
+		meta.hlsl_windows.resize(num_windows);
+		for (auto &window : meta.hlsl_windows)
+		{
+			window.type_id = vec4_type;
+			window.is_integer = false;
+			window.vecsize = 4;
+			window.bits = 32;
+		}
+		return var_id;
+	}
 
 	spv::Id type_id = ubo.block_type;
 	if (range_size != 1)
@@ -1103,8 +1240,8 @@ spv::Id Converter::Impl::create_hlsl_friendly_ubo_variable(const llvm::MDNode *c
 			type_id = builder.makeArrayType(type_id, builder.makeUintConstant(range_size), 0);
 	}
 
-	spv::Id var_id = create_variable(spv::StorageClassUniform, type_id,
-	                                 name.empty() ? nullptr : name.c_str());
+	var_id = create_variable(spv::StorageClassUniform, type_id,
+	                         name.empty() ? nullptr : name.c_str());
 
 	// OpMemberName per register window: this is what spirv-cross turns into
 	// cbuffer field declarations when decompiling back to HLSL.
@@ -1970,85 +2107,10 @@ struct UBOTypeBuilder
 static bool ubo_structural_feasible(Converter::Impl &impl, const llvm::Module &module,
                                     uint32_t cbv_index, const Converter::Impl::SBLayoutNode &root)
 {
-	struct UBOLoadInfo
-	{
-		const llvm::CallInst *call;
-		uint32_t reg_index;
-		unsigned lane_count;
-		unsigned lane_bytes;
-	};
-
 	// Pass 1: collect the CBufferLoadLegacy calls that address this cbuffer.
 	Vector<UBOLoadInfo> loads;
-	for (const llvm::Function *func : module)
-	{
-		for (llvm::BasicBlock &bb : *func)
-		{
-			for (llvm::Instruction &inst : bb)
-			{
-				const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-				if (!call || !value_is_dx_op_instrinsic(call, DXIL::Op::CBufferLoadLegacy))
-					continue;
-
-				// Handles come from either the legacy dx.op.createHandle pattern
-				// or the metadata dx.op.createHandleForLib pattern; the cbv index
-				// map filled by the analysis pass covers both.
-				uint32_t load_cbv_index;
-				auto idx_itr = impl.llvm_value_to_cbv_resource_index_map.find(call->getOperand(1));
-				if (idx_itr != impl.llvm_value_to_cbv_resource_index_map.end())
-				{
-					load_cbv_index = idx_itr->second;
-				}
-				else
-				{
-					const auto *handle_call = llvm::dyn_cast<llvm::CallInst>(call->getOperand(1));
-					if (!handle_call || !value_is_dx_op_instrinsic(handle_call, DXIL::Op::CreateHandle))
-						return false;
-
-					uint32_t resource_class, range_id;
-					if (!get_constant_operand(handle_call, 1, &resource_class) ||
-					    !get_constant_operand(handle_call, 2, &range_id))
-						return false;
-					if (resource_class != unsigned(DXIL::ResourceType::CBV))
-						continue;
-					load_cbv_index = range_id;
-				}
-				if (load_cbv_index != cbv_index)
-					continue;
-
-				uint32_t reg_index;
-				// Dynamic register indices are allowed: every register window
-				// must either resolve statically or live inside a 16-byte
-				// strided array member (checked after the static pass).
-				bool dynamic = !get_constant_operand(call, 2, &reg_index);
-
-				auto *result_type = call->getType();
-				if (!type_is_composite_return_value(result_type))
-					return false;
-				auto *component = get_composite_element_type(result_type);
-
-				UBOLoadInfo info = {};
-				info.call = call;
-				info.reg_index = dynamic ? ~0u : reg_index;
-				if (type_is_16bit(component))
-				{
-					info.lane_count = 8;
-					info.lane_bytes = 2;
-				}
-				else if (type_is_64bit(component))
-				{
-					info.lane_count = 2;
-					info.lane_bytes = 8;
-				}
-				else
-				{
-					info.lane_count = 4;
-					info.lane_bytes = 4;
-				}
-				loads.push_back(info);
-			}
-		}
-	}
+	if (!ubo_collect_cbv_legacy_loads(impl, module, cbv_index, loads))
+		return false;
 
 	// Pass 2: track which ABI lanes the shader actually consumes.  The
 	// vendored IR has no use lists, so scan extractvalue instructions forward
@@ -2104,6 +2166,52 @@ static bool ubo_structural_feasible(Converter::Impl &impl, const llvm::Module &m
 			                             loads[i].lane_bytes, nullptr, chain, elem_index, comp_index,
 			                             leaf))
 				return false;
+		}
+	}
+
+	// Pass 4: a dynamic register index keeps the structural representation
+	// only when it can be lowered without a select tree over every named
+	// member (which materializes the whole cbuffer).  Two shapes qualify:
+	// the affine index (reg = mul * v + add) walking an array member with a
+	// 16-byte-multiple stride, or an index provably confined to plain
+	// 16-byte-strided arrays.  Otherwise reject and fall back to the
+	// windowed-array block.
+	for (unsigned i = 0; i < loads.size(); i++)
+	{
+		if (loads[i].reg_index == ~0u)
+		{
+			int64_t reg_mul = 0, reg_add = 0;
+			uint64_t var_align = 1;
+			if (!impl.ubo_analyze_affine_reg_index(loads[i].call->getOperand(2), reg_mul, reg_add, var_align))
+			{
+				reg_mul = 1;
+				reg_add = 0;
+				var_align = 1;
+			}
+
+			Vector<uint32_t> affine_chain;
+			uint32_t base_reg = 0, elem_stride_regs = 0, elem_local = 0;
+			const Converter::Impl::SBLayoutNode *elem = nullptr;
+			if (reg_mul > 0 &&
+			    impl.ubo_find_affine_dynamic_array(root, reg_mul, reg_add, var_align, 16, affine_chain, base_reg,
+			                                       elem_stride_regs, elem_local, elem))
+				continue;
+
+			bool all_windows_plain = true;
+			for (unsigned w = 0; w < num_windows; w++)
+			{
+				Vector<uint32_t> dyn_chain;
+				uint32_t plain_base_reg;
+				const Converter::Impl::SBLayoutNode *plain_elem = nullptr;
+				if (!impl.ubo_find_dynamic_window_array(root, w, dyn_chain, plain_base_reg, plain_elem))
+				{
+					all_windows_plain = false;
+					break;
+				}
+			}
+			if (!all_windows_plain)
+				return false;
+			break;
 		}
 	}
 
@@ -2280,6 +2388,259 @@ bool Converter::Impl::ubo_find_dynamic_window_array(const SBLayoutNode &root, ui
 				base_reg = node_base / 16;
 				elem = &node->children[0];
 				return true;
+			}
+			// An array which does not cover the window cannot contain it.
+			nodes.pop_back();
+			bases.pop_back();
+			child_indices.pop_back();
+			if (!chain.empty())
+				chain.pop_back();
+			break;
+		}
+
+		default:
+			nodes.pop_back();
+			bases.pop_back();
+			child_indices.pop_back();
+			if (!chain.empty())
+				chain.pop_back();
+			break;
+		}
+	}
+	return false;
+}
+
+bool Converter::Impl::ubo_analyze_affine_reg_index(const llvm::Value *value, int64_t &mul, int64_t &add,
+                                                   uint64_t &var_align) const
+{
+	// Affine form reg = mul * v + add over ONE variable v with known
+	// reachability alignment (v is a multiple of var_align).  Any
+	// subexpression the scan cannot model becomes the variable v itself;
+	// and(x, 2^k) becomes a variable aligned to 2^k.  A composition with two
+	// independent variables fails.
+	mul = 1;
+	add = 0;
+	var_align = 1;
+
+	if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value))
+	{
+		mul = 0;
+		add = int64_t(constant->getUniqueInteger().getZExtValue());
+		return true;
+	}
+
+	const auto *bin_op = llvm::dyn_cast<llvm::BinaryOperator>(value);
+	if (!bin_op)
+		return true; // opaque leaf: it *is* the variable
+
+	int64_t m0, a0, m1, a1;
+	uint64_t al0, al1;
+	uint64_t shift;
+	switch (bin_op->getOpcode())
+	{
+	case llvm::Instruction::And:
+	{
+		// and(x, 2^k) yields multiples of 2^k: a variable aligned to 2^k.
+		// Non-power-of-two masks lose the alignment (and(x, 3) is aligned to
+		// 1 only via its two low bits, treat conservatively as opaque).
+		const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(0));
+		if (!constant)
+			constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(1));
+		if (constant)
+		{
+			uint64_t mask = constant->getUniqueInteger().getZExtValue();
+			if (mask != 0 && (mask & (mask - 1)) == 0)
+			{
+				mul = 1;
+				add = 0;
+				var_align = mask;
+				return true;
+			}
+		}
+		return true; // opaque variable, no known alignment
+	}
+
+	case llvm::Instruction::Add:
+		if (!ubo_analyze_affine_reg_index(bin_op->getOperand(0), m0, a0, al0) ||
+		    !ubo_analyze_affine_reg_index(bin_op->getOperand(1), m1, a1, al1))
+			return false;
+		if (m0 != 0 && m1 != 0)
+			return false; // two independent variables
+		mul = m0 + m1;
+		add = a0 + a1;
+		var_align = m0 != 0 ? al0 : (m1 != 0 ? al1 : 1);
+		return true;
+
+	case llvm::Instruction::Sub:
+		if (!ubo_analyze_affine_reg_index(bin_op->getOperand(0), m0, a0, al0) ||
+		    !ubo_analyze_affine_reg_index(bin_op->getOperand(1), m1, a1, al1))
+			return false;
+		if (m0 != 0 && m1 != 0)
+			return false;
+		mul = m0 - m1;
+		add = a0 - a1;
+		var_align = m0 != 0 ? al0 : (m1 != 0 ? al1 : 1);
+		return true;
+
+	case llvm::Instruction::Mul:
+		if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(0)))
+		{
+			if (!ubo_analyze_affine_reg_index(bin_op->getOperand(1), m1, a1, al1))
+				return false;
+			mul = int64_t(constant->getUniqueInteger().getZExtValue()) * m1;
+			add = int64_t(constant->getUniqueInteger().getZExtValue()) * a1;
+			var_align = al1;
+			return true;
+		}
+		if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(1)))
+		{
+			if (!ubo_analyze_affine_reg_index(bin_op->getOperand(0), m0, a0, al0))
+				return false;
+			mul = int64_t(constant->getUniqueInteger().getZExtValue()) * m0;
+			add = int64_t(constant->getUniqueInteger().getZExtValue()) * a0;
+			var_align = al0;
+			return true;
+		}
+		return false; // variable * variable is not affine
+
+	case llvm::Instruction::Shl:
+		if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(1)))
+		{
+			shift = constant->getUniqueInteger().getZExtValue();
+			if (shift >= 63)
+				return false;
+			if (!ubo_analyze_affine_reg_index(bin_op->getOperand(0), m0, a0, al0))
+				return false;
+			mul = m0 << shift;
+			add = a0 << shift;
+			var_align = al0 << shift;
+			return true;
+		}
+		return false;
+
+	case llvm::Instruction::Or:
+	{
+		// or(x, c) equals x + c when x's reachable values never touch the c
+		// bits, i.e. x is aligned to (c + 1) and c + 1 is a power of two
+		// (the DXC pattern for `matrixArray[i].row3` style packed indexing).
+		const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(0));
+		if (!constant)
+			constant = llvm::dyn_cast<llvm::ConstantInt>(bin_op->getOperand(1));
+		if (constant)
+		{
+			uint64_t mask = constant->getUniqueInteger().getZExtValue();
+			uint64_t span = mask + 1;
+			if (mask != 0 && (span & (span - 1)) == 0)
+			{
+				const llvm::Value *other = bin_op->getOperand(0) == constant ? bin_op->getOperand(1)
+				                                                            : bin_op->getOperand(0);
+				int64_t om, oa;
+				uint64_t oal;
+				if (!ubo_analyze_affine_reg_index(other, om, oa, oal))
+					return false;
+				if ((om * oal) % int64_t(span) != 0)
+					return false;
+				mul = om;
+				add = oa + int64_t(mask);
+				var_align = oal;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	default:
+		return true; // lshr/and/xor/... : an opaque leaf, it *is* the variable
+		             // (mul = 1, add = 0 already set)
+	}
+}
+
+bool Converter::Impl::ubo_find_affine_dynamic_array(const SBLayoutNode &root, int64_t reg_mul, int64_t reg_add,
+                                                    uint64_t var_align, uint32_t window_size, Vector<uint32_t> &chain,
+                                                    uint32_t &base_reg, uint32_t &elem_stride_regs, uint32_t &elem_local,
+                                                    const SBLayoutNode *&elem) const
+{
+	chain.clear();
+	elem = nullptr;
+	base_reg = UINT32_MAX;
+	elem_stride_regs = 0;
+	elem_local = UINT32_MAX;
+
+	if (reg_mul <= 0 || reg_add < 0)
+		return false;
+
+	// DFS over the member tree, tracking absolute offsets: an array member
+	// whose stride is a multiple of 16 bytes and which contains the constant
+	// part of the window (reg_add * 16) at the same element-relative offset
+	// for every reachable register (byte_mul = reg_mul * 16 must be a stride
+	// multiple) keeps the load expressible as a named member chain.
+	Vector<const SBLayoutNode *> nodes;
+	Vector<uint32_t> bases;
+	Vector<unsigned> child_indices;
+	nodes.push_back(&root);
+	bases.push_back(0);
+	child_indices.push_back(0);
+
+	while (!nodes.empty())
+	{
+		const SBLayoutNode *node = nodes.back();
+		uint32_t node_base = bases.back();
+		unsigned &child_idx = child_indices.back();
+
+		switch (node->kind)
+		{
+		case SBLayoutNode::Kind::Struct:
+		{
+			if (child_idx >= node->children.size())
+			{
+				nodes.pop_back();
+				bases.pop_back();
+				child_indices.pop_back();
+				if (!chain.empty())
+					chain.pop_back();
+				continue;
+			}
+			const auto &child = node->children[child_idx];
+			uint32_t child_base = node_base + child.offset;
+			if (child.size != 0 && window_size <= child.size &&
+			    reg_add * 16 >= int64_t(child_base) &&
+			    reg_add * 16 + window_size <= int64_t(child_base + child.size))
+			{
+				unsigned child_index = child_idx;
+				child_idx++;
+				chain.push_back(child_index);
+				nodes.push_back(&child);
+				bases.push_back(child_base);
+				child_indices.push_back(0);
+			}
+			else
+				child_idx++;
+			break;
+		}
+
+		case SBLayoutNode::Kind::Array:
+		{
+			uint32_t stride = node->array_stride;
+			uint32_t stride_regs = stride / 16;
+			if (stride >= 16 && (stride % 16) == 0 && (node_base % 16) == 0 &&
+			    node->children.size() == 1 && stride_regs != 0)
+			{
+				// Every reachable register window must land at the same
+				// element-relative byte offset: the variable part of the
+				// index (mul * var_align registers) quantizes onto whole
+				// elements, and the constant part fixes one in-element row.
+				int64_t reach_bytes = reg_mul * int64_t(var_align) * 16;
+				int64_t rel = reg_add * 16 - int64_t(node_base);
+				if (rel >= 0 && (reach_bytes % stride) == 0 &&
+				    (rel % stride) + int64_t(window_size) <= stride &&
+				    rel + int64_t(window_size) <= int64_t(stride) * node->array_count)
+				{
+					base_reg = node_base / 16;
+					elem_stride_regs = stride_regs;
+					elem_local = uint32_t(rel % stride);
+					elem = &node->children[0];
+					return true;
+				}
 			}
 			// An array which does not cover the window cannot contain it.
 			nodes.pop_back();
@@ -2917,27 +3278,115 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 		    };
 		dump(out_layout.root, 0);
 	}
+	// Signedness recovery: the reflection annotations collapse int16/uint16
+	// (and int32/uint32, int64/uint64) into one scalar class, but the IR
+	// consumers reveal the real declared type: sext or a signed icmp/div on a
+	// loaded member means the member was declared signed in the original HLSL.
+	// Without this, the recompiled shader declares the member unsigned and dxc
+	// folds the signed-only branches away (e.g. `flags < 0` on a uint16_t is
+	// constant-false), silently changing shader behaviour.
 	for (auto &access : tracking.structured_accesses)
 	{
-		if (access.offset + access.size > stride)
+		if (access.is_store || !access.call)
+			continue;
+
+		// The vendored IR has no use lists; scan every instruction and classify
+		// the ones that consume the load (or its extracted lanes).
+		auto value_is_used_signed = [&](auto &&value_is_used_signed, const llvm::Value *value) -> bool
 		{
-			if (getenv("SB_DIAG"))
-				fprintf(stderr, "SB: diag '%s' access offset=%u size=%u out of range (stride=%u)\n", name.c_str(),
-				        access.offset, access.size, stride);
+			for (const llvm::Function *func : impl.bitcode_parser.get_module())
+			{
+				for (llvm::BasicBlock &bb : *func)
+				{
+					for (llvm::Instruction &inst : bb)
+					{
+						bool references = false;
+						for (unsigned op = 0; op < inst.getNumOperands(); op++)
+						{
+							if (inst.getOperand(op) == value)
+							{
+								references = true;
+								break;
+							}
+						}
+						if (!references)
+							continue;
+
+						if (const auto *cast = llvm::dyn_cast<llvm::CastInst>(&inst))
+						{
+							if (cast->getOpcode() == llvm::Instruction::SExt)
+								return true;
+							continue;
+						}
+						if (const auto *cmp = llvm::dyn_cast<llvm::CmpInst>(&inst))
+						{
+							switch (cmp->getPredicate())
+							{
+							case llvm::CmpInst::ICMP_SLT:
+							case llvm::CmpInst::ICMP_SLE:
+							case llvm::CmpInst::ICMP_SGT:
+							case llvm::CmpInst::ICMP_SGE:
+								return true;
+							default:
+								break;
+							}
+							continue;
+						}
+						if (const auto *bin_op = llvm::dyn_cast<llvm::BinaryOperator>(&inst))
+						{
+							if (bin_op->getOpcode() == llvm::Instruction::SDiv ||
+							    bin_op->getOpcode() == llvm::Instruction::SRem)
+								return true;
+							continue;
+						}
+						if (const auto *extract = llvm::dyn_cast<llvm::ExtractValueInst>(&inst))
+						{
+							if (value_is_used_signed(value_is_used_signed, extract))
+								return true;
+						}
+					}
+				}
+			}
 			return false;
-		}
+		};
+
+		if (!value_is_used_signed(value_is_used_signed, access.call))
+			continue;
+
 		Vector<Vector<uint32_t>> chunk_indices;
 		Vector<const Converter::Impl::SBLayoutNode *> chunk_leaves;
 		Vector<uint32_t> chunk_lane_starts, chunk_lane_counts;
-		// Loads may stop inside the last leaf (the enclosing leaf is loaded
-		// and the covered lanes extracted); stores must tile whole leaves.
 		if (!structured_resolve_span(out_layout.root, access.offset, access.size, chunk_indices,
-		                             chunk_leaves, chunk_lane_starts, chunk_lane_counts, !access.is_store))
+		                             chunk_leaves, chunk_lane_starts, chunk_lane_counts, true))
+			continue;
+
+		for (auto *leaf : chunk_leaves)
 		{
+			const llvm::Type *scalar = leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector &&
+			                                   !leaf->children.empty()
+			                               ? leaf->children[0].type
+			                               : leaf->type;
+			if (!scalar || scalar->getTypeID() != llvm::Type::TypeID::IntegerTyID)
+				continue;
+			unsigned signed_class;
+			switch (scalar->getIntegerBitWidth())
+			{
+			case 16:
+				signed_class = 2;
+				break;
+			case 32:
+				signed_class = 4;
+				break;
+			case 64:
+				signed_class = 6;
+				break;
+			default:
+				continue;
+			}
+			sb_apply_scalar_class(const_cast<Converter::Impl::SBLayoutNode &>(*leaf), signed_class);
 			if (getenv("SB_DIAG"))
-				fprintf(stderr, "SB: diag '%s' access offset=%u size=%u store=%d FAILED member resolve\n",
-				        name.c_str(), access.offset, access.size, int(access.is_store));
-			full_coverage = false;
+				fprintf(stderr, "SB: signed member recovered at offset %u (bits %u)\n",
+				        access.offset, scalar->getIntegerBitWidth());
 		}
 	}
 

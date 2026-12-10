@@ -1550,6 +1550,25 @@ static bool structured_resolve_leaf_at_abs(const Converter::Impl::SBLayoutNode &
 			leaf_base = node_base;
 			return true;
 		}
+		// Component access inside a vector element: resolve the scalar
+		// component when the target lands on a lane boundary.  Without this,
+		// single-component stores into a vector-element structured buffer
+		// (e.g. float4 stored as .y) fail whole-leaf tiling and degrade the
+		// entire buffer to a byte-addressable alias view.
+		if (node.kind == Converter::Impl::SBLayoutNode::Kind::Vector &&
+		    node.vector_count > 0 && !node.children.empty())
+		{
+			uint32_t lane_bytes = node.size / node.vector_count;
+			uint32_t rel = target - node_base;
+			if (lane_bytes != 0 && rel < node.size && (rel % lane_bytes) == 0 &&
+			    node.children[0].size == lane_bytes)
+			{
+				indices.push_back(rel / lane_bytes);
+				*leaf = &node.children[0];
+				leaf_base = target;
+				return true;
+			}
+		}
 		return false;
 
 	case Converter::Impl::SBLayoutNode::Kind::Array:
@@ -1628,6 +1647,32 @@ bool structured_resolve_span(const Converter::Impl::SBLayoutNode &root, uint32_t
 		uint32_t remaining = end - cursor;
 		if (cursor + leaf->size > end)
 		{
+			// A store cannot stop inside a leaf.  A partial store over a
+			// vector leaf can tile across its scalar components instead
+			// (e.g. float4 element stored as two .xy floats), keeping the
+			// buffer on the typed structured view instead of degrading the
+			// whole resource to a byte-addressable alias view.
+			if (!allow_partial_tail && leaf->kind == Converter::Impl::SBLayoutNode::Kind::Vector &&
+			    leaf->vector_count > 0 && !leaf->children.empty() &&
+			    (leaf->size % leaf->vector_count) == 0 &&
+			    leaf->children[0].size == leaf->size / leaf->vector_count)
+			{
+				uint32_t lane_bytes = leaf->size / leaf->vector_count;
+				if ((remaining % lane_bytes) == 0)
+				{
+					uint32_t tile_lanes = remaining / lane_bytes;
+					for (uint32_t l = 0; l < tile_lanes; l++)
+					{
+						chunk_indices.push_back(indices);
+						chunk_indices.back().push_back(l);
+						chunk_leaves.push_back(&leaf->children[0]);
+						chunk_lane_starts.push_back(0);
+						chunk_lane_counts.push_back(1);
+					}
+					cursor = end;
+					continue;
+				}
+			}
 			// Partial tail: the access granularity must split the leaf evenly.
 			// The granularity is the lane size, not the lane count: a half3
 			// load (6 bytes, 3 lanes of 2) out of a half4 member is fine and

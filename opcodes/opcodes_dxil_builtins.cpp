@@ -628,7 +628,8 @@ static void update_raw_access_tracking_for_structured(
 	const llvm::Value *byte_offset,
 	uint32_t vecsize,
 	bool raw_byte_offset_units,
-	bool is_store)
+	bool is_store,
+	const llvm::CallInst *call = nullptr)
 {
     // Structured buffer field reconstruction: remember the byte offsets
     // (elementOffset within the element) and access sizes of loads/stores with
@@ -659,7 +660,7 @@ static void update_raw_access_tracking_for_structured(
             {
                 uint64_t size = uint64_t(vecsize) * (raw_width_to_bits(raw_width) / 8);
                 if (size < 0x10000u)
-                    tracking.record_structured_access(uint32_t(byte), uint32_t(size), is_store);
+                    tracking.record_structured_access(uint32_t(byte), uint32_t(size), is_store, call);
             }
         }
     }
@@ -956,7 +957,8 @@ static void analyze_dxil_buffer_load(Converter::Impl &impl, const llvm::CallInst
 				                                          vecsize,
 				                                          opcode == DXIL::Op::RawBufferLoad ||
 				                                          opcode == DXIL::Op::RawBufferVectorLoad,
-				                                          false);
+				                                          false,
+										  instruction);
 			}
 		}
 	}
@@ -1016,7 +1018,8 @@ static void analyze_dxil_buffer_store(Converter::Impl &impl, const llvm::CallIns
 				                                          vecsize,
 				                                          opcode == DXIL::Op::RawBufferStore ||
 				                                          opcode == DXIL::Op::RawBufferVectorStore,
-				                                          true);
+				                                          true,
+										  instruction);
 			}
 		}
 		impl.shader_analysis.has_side_effects = true;
