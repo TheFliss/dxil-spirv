@@ -376,131 +376,35 @@ static llvm::Value *get_bitwise_not_from_xor(llvm::Value *a, llvm::Value *b)
 template <typename InstructionType>
 static spv::Id emit_integer_division_instruction(Converter::Impl &impl, const InstructionType *instruction, spv::Op opcode)
 {
-	auto &builder = impl.builder();
-
-	// Integer division has special behaviour regarding division by 0: At the HLSL
-	// and LLVM IR level, division by 0 is undefined behaviour and compilers may
-	// optimize assuming that the divisor is non-zero. Any division in the IR
-	// itself however behaves like DXBC when 0 is encountered, i.e. the result
-	// is -1.
-	//
-	// In SPIR-V, integer division by zero also constitutes undefined behaviour,
-	// and at least Nvidia drivers will optimize. Any solution that ensures the
-	// divisor cannot be zero works, but since we have no easy way to insert control
-	// flow here, simply set the divisor to -1.
-	//
-	// See: https://github.com/microsoft/DirectXShaderCompiler/issues/3150
-	auto divisor = instruction->getOperand(1);
-	bool is_signed = opcode == spv::OpSDiv || opcode == spv::OpSRem;
-
-	// Signed division is width sensitive. Sign-extend odd widths first.
+	// Integer division keeps the raw SPIR-V op.  Division by zero is
+	// undefined behaviour at every level of the original pipeline (HLSL ->
+	// LLVM IR -> DXBC -> hardware), and the DXBC the game ships contains
+	// plain udiv/urem/sdiv/srem instructions, so a recompiled shader must
+	// let the hardware answer the zero-divisor case the same way the
+	// original does.  dxil-spirv used to rewrite non-constant divisors
+	// into guarded helper calls (UDiv/UMod/SDiv/SRem) returning 0xFFFFFFFF,
+	// a deliberate narrowing of UB that is observable on real hardware:
+	// a shader dispatching with a zero "partial-panel rows" field runs its
+	// whole last panel on den == 0, and the -1 substitution moves the pixel
+	// coordinates out of the screen there, drawing a band of wrong or
+	// missing rows the original does not draw (analysis of
+	// 2.Direct3D_SM65.Compute, the _166/_167 coordinate formula).
+	// Raw OpUDiv/OpUMod/OpSDiv/OpSRem preserve the original behaviour.
+	// See https://github.com/microsoft/DirectXShaderCompiler/issues/3150
+	// for the analysis that motivated the old guard.
 	const auto operand_id = [&](unsigned index) -> spv::Id
 	{
-		if (is_signed)
+		if (opcode == spv::OpSDiv || opcode == spv::OpSRem)
 			return build_naturally_extended_value(impl, instruction->getOperand(index), true);
 		else
 			return impl.get_id_for_value(instruction->getOperand(index));
 	};
 
-	// No need to add any extra code for instructions that have a constant
-	// divisor that isn't zero
-	bool is_constant_divisor = llvm::isa<llvm::ConstantInt>(divisor) &&
-		instruction->getType()->getTypeID() != llvm::Type::TypeID::VectorTyID;
-
-	if (is_constant_divisor && llvm::cast<llvm::ConstantInt>(divisor)->getUniqueInteger().getZExtValue())
-	{
-		auto op = impl.allocate(opcode, instruction);
-		op->add_id(operand_id(0));
-		op->add_id(operand_id(1));
-		impl.add(op);
-		return op->id;
-	}
-
-	auto *scalar_type = instruction->getType()->getScalarType();
-
-	if (is_constant_divisor)
-	{
-		// Any constant divisor would be 0 here
-		switch (physical_integer_bit_width(scalar_type->getIntegerBitWidth()))
-		{
-		case 16:
-			return builder.makeUint16Constant(UINT16_MAX);
-		case 32:
-			return builder.makeUintConstant(UINT32_MAX);
-		case 64:
-			return builder.makeUint64Constant(UINT64_MAX);
-		default:
-			return 0;
-		}
-	}
-
-	ExpectAssumeCodes expect_assume_code;
-	HelperCall helper;
-
-	switch (opcode)
-	{
-	case spv::OpUDiv:
-		helper = HelperCall::UDiv;
-		expect_assume_code = ExpectAssumeUDivByZero;
-		break;
-	case spv::OpUMod:
-		helper = HelperCall::UMod;
-		expect_assume_code = ExpectAssumeUModByZero;
-		break;
-	case spv::OpSDiv:
-		helper = HelperCall::SDiv;
-		expect_assume_code = ExpectAssumeSDivByZero;
-		break;
-	default:
-		helper = HelperCall::SRem;
-		expect_assume_code = ExpectAssumeSRemByZero;
-		break;
-	}
-
-	spv::Id call_id = impl.spirv_module.get_helper_call_id(helper, impl.get_type_id(instruction->getType()));
-
-	Operation *call;
-	if (llvm::isa<llvm::ConstantExpr>(instruction))
-		call = impl.allocate(spv::OpFunctionCall, impl.get_type_id(instruction->getType()));
-	else
-		call = impl.allocate(spv::OpFunctionCall, instruction);
-
-	if (impl.options.instruction_instrumentation.enabled &&
-	    impl.options.instruction_instrumentation.type == InstructionInstrumentationType::ExpectAssume)
-	{
-		unsigned vecsize = 1;
-		if (auto *vec = llvm::dyn_cast<llvm::VectorType>(instruction->getType()))
-			vecsize = vec->getVectorNumElements();
-
-		spv::Id bool_type = builder.makeBoolType();
-		if (vecsize > 1)
-			bool_type = builder.makeVectorType(bool_type, vecsize);
-
-		auto *eq = impl.allocate(spv::OpINotEqual, bool_type);
-		eq->add_id(operand_id(1));
-		eq->add_id(builder.makeNullConstant(impl.get_type_id(instruction->getOperand(1)->getType())));
-		impl.add(eq);
-
-		if (vecsize > 1)
-		{
-			auto *all = impl.allocate(spv::OpAll, builder.makeBoolType());
-			all->add_id(eq->id);
-			impl.add(all);
-			eq = all;
-		}
-
-		auto *assert_non_zero = impl.allocate(spv::OpAssumeTrueKHR);
-		assert_non_zero->add_id(eq->id);
-		assert_non_zero->add_id(builder.makeUintConstant(expect_assume_code));
-		impl.add(assert_non_zero);
-	}
-
-	call->add_id(call_id);
-	call->add_id(operand_id(0));
-	call->add_id(operand_id(1));
-	impl.add(call);
-
-	return call->id;
+	auto op = impl.allocate(opcode, instruction);
+	op->add_id(operand_id(0));
+	op->add_id(operand_id(1));
+	impl.add(op);
+	return op->id;
 }
 
 template <typename InstructionType>
