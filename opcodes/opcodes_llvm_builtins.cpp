@@ -2303,8 +2303,69 @@ bool emit_compare_instruction(Converter::Impl &impl, const llvm::CmpInst *instru
 
 	Operation *op = impl.allocate(opcode, instruction);
 
-	uint32_t id0 = build_naturally_extended_value(impl, instruction->getOperand(0), signed_input);
-	uint32_t id1 = build_naturally_extended_value(impl, instruction->getOperand(1), signed_input);
+	// Integer literal constants are created unsigned everywhere else, but a
+	// signed comparison against a 16/32/64-bit literal must keep the literal
+	// signed: SPIRV-Cross prints it with its SPIR-V type, and `int16_t flags <
+	// uint16_t(0)` promotes to an unsigned comparison in HLSL, which dxc then
+	// constant-folds to false, silently eliminating the signed-only branch.
+	auto make_compare_operand = [&](const llvm::Value *value) -> uint32_t {
+		if (signed_input)
+		{
+			if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value))
+			{
+				auto &builder = impl.builder();
+				long long signed_value = constant->getUniqueInteger().getSExtValue();
+				switch (physical_integer_bit_width(constant->getType()->getIntegerBitWidth()))
+				{
+				case 8:
+					return builder.makeInt8Constant(static_cast<signed char>(signed_value));
+				case 16:
+					return builder.makeInt16Constant(short(signed_value));
+				case 32:
+					return builder.makeIntConstant(int(signed_value));
+				case 64:
+					return builder.makeInt64Constant(signed_value);
+				default:
+					break;
+				}
+			}
+		}
+		return build_naturally_extended_value(impl, value, signed_input);
+	};
+
+	// The DXC reflection annotations collapse int16/uint16 members into one
+	// scalar class, so a struct member declared `int16_t flags` in HLSL is
+	// emitted as uint16_t here.  SPIRV-Cross prints the operands with their
+	// variable types, and HLSL then promotes `uint16_t flags < int16_t(0)` to
+	// an unsigned comparison that dxc constant-folds to false - silently
+	// eliminating the signed-only unpack branches (24 sign decodes lost in one
+	// Refraction shader).  Rewrite the common `slt i16 X, 0` into its exact
+	// unsigned equivalent `(X & 0x8000) != 0`, which survives the printing
+	// without any casts.
+	if (instruction->getPredicate() == llvm::CmpInst::ICMP_SLT &&
+	    instruction->getOperand(0)->getType()->getScalarType()->getIntegerBitWidth() == 16)
+	{
+		const auto *rhs = llvm::dyn_cast<llvm::ConstantInt>(instruction->getOperand(1));
+		if (rhs && rhs->getUniqueInteger().getSExtValue() == 0)
+		{
+			auto &builder = impl.builder();
+			spv::Id bool_ty = builder.makeBoolType();
+			uint32_t value_id = impl.get_id_for_value(instruction->getOperand(0));
+			uint32_t mask = builder.makeUint16Constant(0x8000);
+			auto *and_op = impl.allocate(spv::OpBitwiseAnd, impl.get_type_id(DXIL::ComponentType::U16, 1, 1));
+			and_op->add_ids({ value_id, mask });
+			impl.add(and_op);
+			uint32_t zero = builder.makeUint16Constant(0);
+			auto *neq = impl.allocate(spv::OpINotEqual, bool_ty);
+			neq->add_ids({ and_op->id, zero });
+			impl.add(neq);
+			impl.rewrite_value(instruction, neq->id);
+			return true;
+		}
+	}
+
+	uint32_t id0 = make_compare_operand(instruction->getOperand(0));
+	uint32_t id1 = make_compare_operand(instruction->getOperand(1));
 	op->add_ids({ id0, id1 });
 
 	impl.add(op);

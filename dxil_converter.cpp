@@ -783,6 +783,9 @@ static HLSLFieldAnnotation parse_field_annotation(const llvm::MDNode *node)
 		}
 	}
 	out.valid = !out.name.empty();
+	if (getenv("SB_DIAG_TAGS"))
+		fprintf(stderr, "TAGS: name='%s' offset=%u vec=%u class=%u major=%u\n",
+		        out.name.c_str(), out.offset, out.vecsize, out.scalar_class, out.matrix_major);
 	return out;
 }
 
@@ -1318,6 +1321,8 @@ struct SBTypeBuilder
 			if (bits == 16)
 			{
 				b.addCapability(spv::CapabilityStorageBuffer16BitAccess);
+				if (getenv("SB_DIAG"))
+					fprintf(stderr, "SB: build16 scalar_class=%u -> %s\n", scalar_class, is_signed ? "int16" : "uint16");
 				return is_signed ? b.makeIntType(16) : b.makeUintType(16);
 			}
 			if (bits == 64)
@@ -3397,8 +3402,8 @@ static bool emit_structured_buffer_view(Converter::Impl &impl, const llvm::MDNod
 			}
 			sb_apply_scalar_class(const_cast<Converter::Impl::SBLayoutNode &>(*leaf), signed_class);
 			if (getenv("SB_DIAG"))
-				fprintf(stderr, "SB: signed member recovered at offset %u (bits %u)\n",
-				        access.offset, scalar->getIntegerBitWidth());
+				fprintf(stderr, "SB: signed member recovered at offset %u (bits %u) node_class now %u type_id=%u\n",
+				        access.offset, scalar->getIntegerBitWidth(), leaf->scalar_class, unsigned(leaf->type_id));
 		}
 	}
 
